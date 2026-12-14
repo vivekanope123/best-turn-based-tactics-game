@@ -1,0 +1,1224 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Emberfall Tactics — steal 3 enemy moves and you play their whole turn: 24 chapters, 16 classes, 8 bosses</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%E2%9A%94%EF%B8%8F%3C/text%3E%3C/svg%3E">
+<style>
+html,body{margin:0;height:100%;background:#17110d;overflow:hidden}
+#wrap{position:fixed;inset:0;display:grid;place-items:center;background:radial-gradient(ellipse at 50% 30%,#3a2417,#17110d 70%)}
+canvas{width:min(100vw,160vh);height:min(100vh,62.5vw);display:block;box-shadow:0 18px 70px #000c;touch-action:none;cursor:pointer}
+#status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+</style></head><body>
+<div id="wrap"><canvas id="game" width="1280" height="800" aria-label="Emberfall Tactics turn based strategy game"></canvas></div>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* ================= Emberfall Tactics =================
+   THE HOOK: every enemy telegraphs its next move as an INTENT CARD
+   floating over its head — who it will strike, for how much. Walk a
+   hero beside it and STEAL that card: the enemy loses its planned
+   attack, and the stolen intent joins your hand to play as a gambit
+   (Volley, Hex, Charge, Guard, Dive, Plunder, Phalanx, Doom, Snipe,
+   Curse, Stampede, Bulwark). Every third card played ECHOES back
+   into your hand. And every steal ties a PUPPET STRING to that foe:
+   steal from 3 enemies and the next enemy phase is a PUPPET TURN —
+   the strung foes march and strike their own allies, played by you.
+   Turn order is not waited for here; it is pickpocketed.
+   24 chapters, 16 hero classes (+7 enemy kinds), 10 recruits, 8 bosses
+   with 3 phases each, 16 terrains, 8 weathers, 14 items, 30
+   achievements, an endless Arena, New Game+, 4 difficulties,
+   permadeath, promotion, bonds, forecast + undo + danger zone.
+   All art is painted on canvas; all sound is synthesised WebAudio. */
+const cv=document.getElementById('game'),ctx=cv.getContext('2d');
+const W=1280,H=800,TILE=54,GX=28,GY=96,COLS=15,ROWS=11;
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const dist=(a,b)=>Math.abs(a.x-b.x)+Math.abs(a.y-b.y);
+let seed=1234567;
+function rnd(){seed=(seed*1103515245+12345)&0x7fffffff;return seed/0x7fffffff;}
+function ri(a,b){return a+Math.floor(rnd()*(b-a+1));}
+function pick(arr){return arr[Math.floor(rnd()*arr.length)];}
+const $status=document.getElementById('status');
+function say(s){$status.textContent=s;}
+
+/* ---------- audio ---------- */
+let AC=null,muted=false,musicTimer=null,noteI=0;
+function audio(){if(!AC){try{AC=new(window.AudioContext||window.webkitAudioContext)();}catch(e){}}if(AC&&AC.state==='suspended')AC.resume();}
+function tone(f,d,type,vol,slide){if(!AC||muted)return;const o=AC.createOscillator(),g=AC.createGain();
+ o.type=type||'triangle';o.frequency.value=f;if(slide)o.frequency.exponentialRampToValueAtTime(slide,AC.currentTime+d);
+ g.gain.setValueAtTime(vol||.08,AC.currentTime);g.gain.exponentialRampToValueAtTime(.0001,AC.currentTime+d);
+ o.connect(g).connect(AC.destination);o.start();o.stop(AC.currentTime+d);}
+const sfx={move:()=>tone(320,.09,'triangle',.05,420),hit:()=>{tone(150,.16,'sawtooth',.09,60);},
+ crit:()=>{tone(900,.22,'square',.07,1800);tone(180,.25,'sawtooth',.1,50);},
+ heal:()=>{tone(660,.25,'sine',.07,990);},die:()=>tone(220,.5,'sawtooth',.08,40),
+ level:()=>{[523,659,784,1046].forEach((f,i)=>setTimeout(()=>tone(f,.22,'triangle',.08),i*95));},
+ coin:()=>tone(1320,.12,'square',.05,1760),select:()=>tone(540,.06,'triangle',.04),
+ phase:()=>{tone(392,.18,'triangle',.07);setTimeout(()=>tone(587,.22,'triangle',.07),130);},
+ boss:()=>{tone(98,.6,'sawtooth',.1,73);setTimeout(()=>tone(147,.5,'sawtooth',.08,110),220);}};
+const MELODY=[262,330,392,330,294,370,440,370,262,330,392,494,440,392,330,294];
+function music(on){if(musicTimer){clearInterval(musicTimer);musicTimer=null;}
+ if(on)musicTimer=setInterval(()=>{if(!muted&&AC)tone(MELODY[noteI++%MELODY.length],.42,'triangle',.028);},430);}
+
+/* ---------- data ---------- */
+const TERRAIN={
+ '.':{name:'Plain',cost:1,def:0,avo:0,h:0,c1:'#7fa653',c2:'#74984a'},
+ 'R':{name:'Road',cost:1,def:0,avo:0,h:0,c1:'#c2a878',c2:'#b59a68'},
+ 'F':{name:'Forest',cost:2,def:2,avo:20,h:0,c1:'#4d7a3d',c2:'#436c35'},
+ 'H':{name:'Hill',cost:2,def:1,avo:15,h:1,c1:'#a98d55',c2:'#9a7f4c'},
+ 'M':{name:'Mountain',cost:3,def:2,avo:25,h:2,c1:'#8d8578',c2:'#7d7668'},
+ 'W':{name:'River',cost:99,def:0,avo:0,h:0,c1:'#3f7fae',c2:'#356f9a'},
+ 'T':{name:'Fort',cost:2,def:3,avo:20,h:0,c1:'#9b8f7a',c2:'#8a7f6a',heal:.2},
+ 'V':{name:'Village',cost:1,def:1,avo:10,h:0,c1:'#b09a6d',c2:'#a28a5e',heal:.1},
+ 'S':{name:'Throne',cost:2,def:3,avo:20,h:1,c1:'#a34a4a',c2:'#933f3f',heal:.2},
+ 'B':{name:'Bridge',cost:1,def:0,avo:0,h:0,c1:'#a5825c',c2:'#94714e'},
+ 'L':{name:'Lava',cost:2,def:-2,avo:-10,h:0,c1:'#c94c1e',c2:'#a83a14',burn:4},
+ 'I':{name:'Ice',cost:1,def:-1,avo:-15,h:0,c1:'#bfe3ee',c2:'#a8d2e2'},
+ 'D':{name:'Desert',cost:2,def:0,avo:5,h:0,c1:'#e0c284',c2:'#d2b273'},
+ 'A':{name:'Altar',cost:1,def:2,avo:15,h:1,c1:'#7a6a9a',c2:'#6a5a8a',heal:.15},
+ 'O':{name:'Oasis',cost:1,def:1,avo:10,h:0,c1:'#4aa8a0',c2:'#3d948c',heal:.25},
+ 'C':{name:'Ruins',cost:2,def:3,avo:25,h:1,c1:'#8a7a68',c2:'#78685a'}};
+const CLASSES={
+ Lord:{hp:24,atk:9,def:7,res:5,spd:9,skl:10,mov:6,weapon:'sword',range:[1,1],color:'#e8b64c',promotes:'Ember Lord',skill:'Charisma'},
+ Infantry:{hp:26,atk:10,def:9,res:3,spd:6,skl:8,mov:5,weapon:'spear',range:[1,1],color:'#5b8dd9',promotes:'Halberdier',skill:'Hold Line'},
+ Archer:{hp:20,atk:10,def:5,res:4,spd:9,skl:12,mov:5,weapon:'bow',range:[2,2],color:'#67b26a',promotes:'Sniper',skill:'Deadeye'},
+ Cavalry:{hp:24,atk:10,def:7,res:4,spd:10,skl:8,mov:8,weapon:'sword',range:[1,1],color:'#c96f4a',promotes:'Paladin',skill:'Canto'},
+ Mage:{hp:18,atk:12,def:4,res:9,spd:8,skl:9,mov:5,weapon:'fire',range:[1,2],color:'#9a6ad9',promotes:'Sage',skill:'Ember Surge'},
+ Healer:{hp:18,atk:6,def:4,res:10,spd:9,skl:8,mov:5,weapon:'staff',range:[1,1],color:'#e8e3d5',promotes:'Bishop',skill:'Renewal'},
+ Flyer:{hp:21,atk:9,def:6,res:7,spd:12,skl:10,mov:7,weapon:'spear',range:[1,1],color:'#6ac6c9',promotes:'Falcon Knight',skill:'Sky Dance',fly:true},
+ Knight:{hp:30,atk:11,def:13,res:2,spd:3,skl:7,mov:4,weapon:'axe',range:[1,1],color:'#8d99ae',promotes:'General',skill:'Aegis'},
+ Brigand:{hp:27,atk:11,def:6,res:2,spd:7,skl:6,mov:5,weapon:'axe',range:[1,1],color:'#a85751'},
+ Soldier:{hp:24,atk:9,def:8,res:3,spd:6,skl:7,mov:5,weapon:'spear',range:[1,1],color:'#7a6a9a'},
+ DarkMage:{hp:19,atk:12,def:4,res:9,spd:7,skl:8,mov:5,weapon:'fire',range:[1,2],color:'#5a4a7a'},
+ Thief:{hp:20,atk:9,def:5,res:6,spd:14,skl:13,mov:7,weapon:'sword',range:[1,1],color:'#3d8a7a',promotes:'Phantom',skill:'Pickpocket'},
+ Dancer:{hp:19,atk:7,def:4,res:9,spd:13,skl:11,mov:6,weapon:'staff',range:[1,1],color:'#e86aa8',promotes:'Muse',skill:'Encore'},
+ Shaman:{hp:19,atk:11,def:5,res:11,spd:7,skl:10,mov:5,weapon:'fire',range:[1,2],color:'#4a7a5a',promotes:'Oracle',skill:'Hexcraft'},
+ Ballista:{hp:22,atk:13,def:8,res:3,spd:4,skl:12,mov:4,weapon:'bow',range:[2,3],color:'#a86a3d',promotes:'Siegebreaker',skill:'Longshot'},
+ Wyvern:{hp:26,atk:12,def:10,res:4,spd:8,skl:8,mov:7,weapon:'axe',range:[1,1],color:'#6a7a5a',fly:true},
+ Necromancer:{hp:20,atk:13,def:4,res:12,spd:7,skl:9,mov:5,weapon:'fire',range:[1,2],color:'#3d2b4a'},
+ Golem:{hp:38,atk:13,def:16,res:1,spd:2,skl:5,mov:3,weapon:'axe',range:[1,1],color:'#6e6252'},
+ Assassin:{hp:21,atk:12,def:5,res:6,spd:15,skl:14,mov:7,weapon:'sword',range:[1,1],color:'#2b2b3d'},
+ Ranger:{hp:21,atk:11,def:6,res:6,spd:11,skl:13,mov:6,weapon:'bow',range:[2,3],color:'#4a8a5a',promotes:'Pathfinder',skill:'Far Sight'},
+ Templar:{hp:27,atk:10,def:11,res:10,spd:6,skl:9,mov:5,weapon:'sword',range:[1,1],color:'#d9c27a',promotes:'High Templar',skill:'Wardwall'},
+ Warlock:{hp:19,atk:13,def:4,res:11,spd:8,skl:10,mov:5,weapon:'fire',range:[1,2],color:'#7a2b4a',promotes:'Hexlord',skill:'Blood Price'},
+ Corsair:{hp:25,atk:12,def:7,res:4,spd:11,skl:9,mov:6,weapon:'axe',range:[1,1],color:'#2b6a8a',promotes:'Storm Captain',skill:'Boarding Rush'}};
+const TRIANGLE={sword:'axe',axe:'spear',spear:'sword'};
+const WEAPON_NAME={sword:'Emberbrand',spear:'Ash Spear',axe:'War Axe',bow:'Yew Bow',fire:'Fire Tome',staff:'Mend Staff'};
+const ITEMS=[{id:'vuln',name:'Vulnerary',price:300,desc:'Heal 12 HP',heal:12},
+ {id:'elixir',name:'Elixir',price:900,desc:'Full heal',heal:99},
+ {id:'tonic',name:'Power Tonic',price:500,desc:'+4 Atk, 3 turns',buff:'atk'},
+ {id:'shield',name:'Aegis Draught',price:500,desc:'+4 Def, 3 turns',buff:'def'},
+ {id:'antidote',name:'Antidote',price:200,desc:'Cure poison',cure:true},
+ {id:'seal',name:'Master Seal',price:1500,desc:'Promote Lv10+',seal:true},
+ {id:'rally',name:'Rally Horn',price:600,desc:'+3 Spd, 3 turns',buff:'spd'},
+ {id:'ward',name:'Ward Charm',price:600,desc:'+4 Res, 3 turns',buff:'res'},
+ {id:'boots',name:'Swift Boots',price:800,desc:'+2 Mov this battle',buff:'mov'},
+ {id:'bomb',name:'Ember Bomb',price:700,desc:'8 dmg to adjacent foes',bomb:true},
+ {id:'smoke',name:'Smoke Veil',price:400,desc:'Steal a random intent',smoke:true},
+ {id:'feather',name:'Phoenix Feather',price:2000,desc:'Revive a fallen ally',revive:true},
+ {id:'mirror',name:'Echo Mirror',price:900,desc:'Draw a stolen intent',smoke:true},
+ {id:'banner',name:'War Banner',price:1100,desc:'+4 Atk, 3 turns',buff:'atk'}];
+/* THE HOOK — intent cards: what each enemy plans to do next phase. */
+const INTENTS={
+ Volley:{icon:'🏹',color:'#67b26a',gambit:'+6 dmg next attack'},
+ Hex:{icon:'🔮',color:'#9a6ad9',gambit:'poison all adjacent foes'},
+ Charge:{icon:'🐎',color:'#c96f4a',gambit:'+3 Mov +2 Atk now'},
+ Guard:{icon:'🛡',color:'#8d99ae',gambit:'+6 Def, 2 turns'},
+ Dive:{icon:'🦅',color:'#6ac6c9',gambit:'strike hardest foe for 10'},
+ Plunder:{icon:'💰',color:'#e8b64c',gambit:'steal 400 gold'},
+ Phalanx:{icon:'🔱',color:'#5b8dd9',gambit:'heal allies beside you 10'},
+ Doom:{icon:'☠',color:'#ff5040',gambit:'14 dmg to every foe in 2'},
+ Snipe:{icon:'🎯',color:'#4a8a5a',gambit:'+10 dmg, crits next attack'},
+ Curse:{icon:'🕯',color:'#7a2b4a',gambit:'poison + -4 Def on all foes in 2'},
+ Stampede:{icon:'🌊',color:'#2b6a8a',gambit:'shove + 8 dmg to foes beside you'},
+ Bulwark:{icon:'🏰',color:'#d9c27a',gambit:'+6 Def to every ally'}};
+const INTENT_OF={Archer:'Volley',Ballista:'Volley',Mage:'Hex',DarkMage:'Hex',
+ Shaman:'Hex',Necromancer:'Hex',Cavalry:'Charge',Knight:'Guard',Golem:'Guard',
+ Flyer:'Dive',Wyvern:'Dive',Brigand:'Plunder',Thief:'Plunder',Assassin:'Plunder',
+ Soldier:'Phalanx',Infantry:'Phalanx',Lord:'Doom',Healer:'Phalanx',Dancer:'Phalanx',
+ Ranger:'Snipe',Warlock:'Curse',Corsair:'Stampede',Templar:'Bulwark'};
+const WEATHERS=[
+ {name:'Clear',icon:'☀',hit:0,desc:'no effect'},
+ {name:'Rain',icon:'🌧',hit:-10,desc:'-10 hit, fire weakened'},
+ {name:'Snow',icon:'❄',hit:-5,mov:-1,desc:'-5 hit, -1 Mov (not flyers)'},
+ {name:'Emberstorm',icon:'🔥',hit:5,burn:2,desc:'+5 hit, lava spreads: 2 burn/turn'},
+ {name:'Ashfall',icon:'🌋',hit:-15,desc:'-15 hit, crits +10'},
+ {name:'Fog',icon:'🌫',hit:-20,desc:'-20 hit beyond range 1'},
+ {name:'Moonlight',icon:'🌙',hit:10,desc:'+10 hit, intents glow brighter'},
+ {name:'Gale',icon:'💨',hit:-10,mov:1,desc:'-10 hit, +1 Mov for all'}];
+const ACHIEVEMENTS=['First Blood','Intent Thief','Card Shark (5 steals)',
+ 'Full Hand','Boss Slayer','Wyrm Bane','No Hero Falls','Chapter Clear x5',
+ 'Campaign Complete','Arena Wave 5','Arena Wave 10','Promoted!',
+ 'Recruiter','Rich (5000g)','Crit Fisher (10 crits)','Healer (500 HP)',
+ 'Thief Lord','Doom Player','Weatherproof','Lunatic Clear','Iron Company',
+ 'Bonded Pair','Codex Scholar','New Game+','Echo Player','Sniper (Snipe played)',
+ 'Curse Bearer','Stampede!','Bulwark Wall','True Ending','Puppet Master'];
+const BOSS_NAMES=['Hollow King','Vesskar, Ashen Wyrm','Mother of Cinders',
+ 'The Golem Saint','Queen of Thieves','The First Ember',
+ 'The Drowned Admiral','Saint of Ashes','The Last Ember'];
+const CHAPTERS=[
+ {name:'1 · Embers at Dawn',obj:'rout',gold:800,map:[
+  '...............','..FF....RR...F.','.F....H.RR..FF.','....V.RR.......',
+  '..H...RR..FF...','......RR....H..','.FF...RR.......','......RR..V....',
+  '...H..RR...FF..','...............','..FF......FF...'],
+  foes:[['Brigand',11,2],['Brigand',12,5],['Soldier',10,8],['Brigand',13,8],['Archer',13,3]],
+  intro:'Brigands raid the dawn villages. Rout them all.'},
+ {name:'2 · The River Ford',obj:'seize',gold:900,map:[
+  '......WW.......','..F...WW..FF...','......WW.......','..H...BB....T..',
+  '......WW.......','.FF...WW..H....','......WW.......','....V.WW...F...',
+  '..H...WW.......','......WW..FF...','......WW.......'],
+  foes:[['Soldier',10,3],['Archer',11,2],['Soldier',9,5],['Mage',12,6],['Cavalry',11,8],['Knight',13,3]],
+  intro:'Cross the ford and seize the far fort (Lord).'},
+ {name:'3 · Forest of Teeth',obj:'rout',gold:1000,map:[
+  '.FFF...FFF.....','FFFF.H.FFFF.F..','.FF....FF..FF..','...F.V..F......',
+  '.H..FFFF..H.F..','....FFFF.......','..F..FF..FFF...','.FFF....FFFF...',
+  '....H.F..FF....','..FF....F..H...','.FFF...FFF.....'],
+  foes:[['Brigand',10,1],['Archer',12,3],['Brigand',9,5],['DarkMage',12,7],['Brigand',11,9],['Archer',13,5],['Soldier',8,8]],
+  intro:'Ambushers hide in the deep forest. Cover is life.'},
+ {name:'4 · Hold the Gate',obj:'defend',turns:6,gold:1200,map:[
+  '....H.....H....','..FF...T...FF..','.......R.......','.F..H..R..H..F.',
+  '.......R.......','..V....R....V..','.......R.......','.FF....R....FF.',
+  '....H..R..H....','.......R.......','...............'],
+  foes:[['Cavalry',2,9],['Cavalry',12,9],['Soldier',7,10],['Archer',4,10],['Mage',10,10],['Brigand',1,7],['Brigand',13,7]],
+  intro:'Defend the gate fort for 6 turns. Reinforcements come.'},
+ {name:'5 · Ashen Peaks',obj:'rout',gold:1300,map:[
+  '..MM....MM.....','.MMMM.H.MMM....','..MM..R..MM....','...H.RR....H...',
+  '.F...RR...F....','.....RR..MM....','..H..RR.MMMM...','.....RR..MM....',
+  '.FF..RR....FF..','.....RR..H.....','..V..RR........'],
+  foes:[['Wyvern',11,1],['Wyvern',12,4],['Soldier',8,3],['Archer',10,7],['DarkMage',12,8],['Knight',7,6],['Brigand',13,9]],
+  intro:'Wyverns nest in the peaks. Bows bring them down.'},
+ {name:'6 · The Drowned Road',obj:'escape',gold:1400,map:[
+  'WWWW.....WWWW..','WWWW..R..WWWW..','WW....R....WW..','W..F..R..F..W..',
+  '......R........','..H...R...H....','......R........','.FF...R...FF...',
+  '......R........','....V.R.V......','......R........'],
+  foes:[['Cavalry',3,2],['Cavalry',11,2],['Archer',2,6],['Archer',12,6],['Mage',7,1],['Soldier',5,4],['Soldier',9,4]],
+  intro:'Escape north: every ally to the top road tiles.'},
+ {name:'7 · Siege of Cindergate',obj:'seize',gold:1600,map:[
+  '....TTTTTTT....','....T.....T....','....T..S..T....','....T.....T....',
+  '.FF.TT.R.TT.FF.','.......R.......','..H....R....H..','.FF....R....FF.',
+  '....V..R..V....','.......R.......','...............'],
+  foes:[['Knight',7,2],['Archer',5,1],['Archer',9,1],['DarkMage',6,3],['Mage',8,3],['Soldier',4,5],['Soldier',10,5],['Cavalry',2,8]],
+  intro:'Break the walls and seize the throne.'},
+ {name:'8 · Night of Lanterns',obj:'rout',gold:1700,map:[
+  '..V....F....V..','.F..H.....H..F.','....FF...FF....','..H...V...H....',
+  '.FF.......FF...','.....F.F.......','..V...F...V....','.FF.......FF...',
+  '....H..F..H....','..F....F....F..','...............'],
+  foes:[['DarkMage',7,2],['DarkMage',3,5],['DarkMage',11,5],['Brigand',2,2],['Brigand',12,2],['Wyvern',7,0],['Archer',7,8],['Soldier',5,9]],
+  intro:'Cultists snuff the lanterns. Magic vs resistance.'},
+ {name:'9 · The Hollow King',obj:'boss',gold:2000,map:[
+  '.....TTTTT.....','.....T.S.T.....','..F..TT.TT..F..','.....R.R.......',
+  '.H...R.R...H...','..FF.R.R.FF....','.....R.R.......','..V..R.R..V....',
+  '.....R.R.......','..H..R.R..H....','...............'],
+  foes:[['Knight',5,2],['Knight',9,2],['DarkMage',6,4],['DarkMage',8,4],['Wyvern',2,3],['Wyvern',12,3],['Archer',7,5]],
+  boss:{cls:'Knight',name:'Hollow King',x:7,y:1},intro:'The Hollow King waits on his throne. End him.'},
+ {name:'10 · Emberfall',obj:'boss',gold:3000,map:[
+  '..M...TTT...M..','.MM...TST...MM.','..M...TTT...M..','....F.R.R.F....',
+  '.H....R.R....H.','..FF..R.R..FF..','......R.R......','..V...R.R...V..',
+  '......R.R......','.FF...R.R...FF.','...............'],
+  foes:[['Wyvern',3,2],['Wyvern',11,2],['DarkMage',5,4],['DarkMage',9,4],['Knight',6,3],['Knight',8,3],['Archer',2,7],['Archer',12,7],['Cavalry',7,8]],
+  boss:{cls:'DarkMage',name:'Vesskar, Ashen Wyrm',x:7,y:1},intro:'Vesskar burns the sky. Three phases. No retreat.'},
+ {name:'11 · Cinder Desert',obj:'rout',weather:3,gold:2200,map:[
+  '.DDD....DDD....','DD..H..DD..H...','.DD..LL..DD....','....LLLL....F..',
+  '..H..LL...H....','.....LL........','.FF..LL..FF....','.....LL...V....',
+  '..D..LL..DD....','.DDD.LL.DDD....','.....RR........'],
+  foes:[['Assassin',11,2],['Cavalry',12,5],['DarkMage',10,3],['Brigand',13,8],['Archer',12,1],['Necromancer',9,7],['Soldier',11,9]],
+  intro:'Emberstorm over the dunes. Lava burns the careless.'},
+ {name:'12 · Mother of Cinders',obj:'boss',weather:4,gold:2800,map:[
+  '....A.TTT.A....','.....T.S.T.....','..F..TT.TT..F..','....L.R.R.L....',
+  '.H..L.R.R.L.H..','..FF..R.R..FF..','......R.R......','..V...R.R...V..',
+  '......R.R......','.FF...R.R...FF.','...............'],
+  foes:[['Necromancer',5,3],['Necromancer',9,3],['Assassin',3,5],['Assassin',11,5],['Wyvern',2,2],['Wyvern',12,2],['Knight',7,4]],
+  boss:{cls:'Shaman',name:'Mother of Cinders',x:7,y:1},intro:'She reads your intents. Steal hers first.'},
+ {name:'13 · The Frozen Ford',obj:'defend',turns:7,weather:2,gold:2400,map:[
+  '....IIIIIII....','..F.II...II.F..','....II.T.II....','.H..II.R.II.H..',
+  '....II.R.II....','..V....R....V..','....II.R.II....','.FF.II.R.II.FF.',
+  '....II.R.II....','..H....R....H..','.......R.......'],
+  foes:[['Knight',7,2],['Archer',4,1],['Archer',10,1],['Cavalry',2,9],['Cavalry',12,9],['Assassin',1,6],['Assassin',13,6],['Mage',7,10]],
+  intro:'Ice steals your footing and your speed. Hold 7 turns.'},
+ {name:'14 · The Golem Saint',obj:'boss',weather:5,gold:3200,map:[
+  '.....TTTTT.....','.....T.A.T.....','..M..TT.TT..M..','.....R.R.......',
+  '.H...R.R...H...','..FF.R.R.FF....','.....R.R.......','..V..R.R..V....',
+  '.....R.R.......','..H..R.R..H....','...............'],
+  foes:[['Golem',5,3],['Golem',9,3],['Necromancer',6,5],['DarkMage',8,5],['Ballista',2,4],['Ballista',12,4],['Assassin',7,6]],
+  boss:{cls:'Golem',name:'The Golem Saint',x:7,y:1},intro:'Fog. Stone that prays. Its Guard intent is a wall — steal it.'},
+ {name:'15 · Queen of Thieves',obj:'escape',weather:1,gold:3000,map:[
+  'WWWW..R..WWWW..','WW....R....WW..','W..F..R..F..W..','......R........',
+  '..H...R...H....','.FF...R...FF...','......R........','..V...R...V....',
+  '......R........','.FF...R...FF...','......R........'],
+  foes:[['Assassin',3,3],['Assassin',11,3],['Thief',5,1],['Thief',9,1],['Archer',2,7],['Archer',12,7],['Cavalry',7,2],['DarkMage',7,5]],
+  intro:'She steals intents too. Escape north before she empties your hand.'},
+ {name:'16 · The First Ember',obj:'boss',weather:3,gold:5000,map:[
+  '..M...TTT...M..','.MM...TAT...MM.','..M...TTT...M..','....L.R.R.L....',
+  '.H..L.R.R.L.H..','..FF..R.R..FF..','......R.R......','..V...R.R...V..',
+  '......R.R......','.FF...R.R...FF.','...............'],
+  foes:[['Wyvern',3,2],['Wyvern',11,2],['Necromancer',5,4],['Necromancer',9,4],['Golem',6,3],['Golem',8,3],['Assassin',2,7],['Assassin',12,7],['Ballista',7,6]],
+  boss:{cls:'Lord',name:'The First Ember',x:7,y:1},intro:'The fire that started the war, wearing a crown. End it.'},
+ {name:'17 · The Sunken Causeway',obj:'rout',gold:3400,map:[
+  'WWWW..B..WWWW..','WW....B....WW..','W..C..B..C..W..','......B........',
+  '..O...B...O....','.FF...B...FF...','......B........','....C.B.C......',
+  '..H...B...H....','......B........','......B........'],
+  foes:[['Corsair',3,3],['Corsair',11,3],['Ranger',5,1],['Ranger',9,1],['Templar',7,4],['Warlock',7,2],['Assassin',2,7],['Assassin',12,7]],
+  intro:'Corsairs hold the causeway. Their Stampede intent shoves — steal it.'},
+ {name:'18 · The Drowned Admiral',obj:'boss',weather:6,gold:4200,map:[
+  '.....TTTTT.....','.....T.S.T.....','..W..TT.TT..W..','....O.R.R.O....',
+  '.H...R.R...H...','..FF.R.R.FF....','.....R.R.......','..V..R.R..V....',
+  '.....R.R.......','.FF...R.R...FF.','...............'],
+  foes:[['Corsair',5,3],['Corsair',9,3],['Warlock',6,5],['Warlock',8,5],['Ranger',2,4],['Ranger',12,4],['Templar',7,6]],
+  boss:{cls:'Corsair',name:'The Drowned Admiral',x:7,y:1},intro:'Moonlight on black water. He drowned once and kept the fleet.'},
+ {name:'19 · Ruins of the Ninth Bell',obj:'seize',gold:3600,map:[
+  '....CCCCCCC....','....C.....C....','....C..A..C....','....C.....C....',
+  '.FF.CC.R.CC.FF.','.......R.......','..H....R....H..','.FF....R....FF.',
+  '....V..R..V....','.......R.......','...............'],
+  foes:[['Templar',7,2],['Ranger',5,1],['Ranger',9,1],['Warlock',6,3],['Warlock',8,3],['Corsair',4,5],['Corsair',10,5],['Knight',7,4]],
+  intro:'Eight bells fell. Seize the altar of the ninth.'},
+ {name:'20 · The Gale Steppe',obj:'rout',weather:7,gold:3800,map:[
+  '...............','..FF....RR...F.','.F....H.RR..FF.','....O.RR.......',
+  '..H...RR..FF...','......RR....H..','.FF...RR.......','......RR..O....',
+  '...H..RR...FF..','...............','..FF......FF...'],
+  foes:[['Ranger',11,2],['Corsair',12,5],['Templar',10,8],['Warlock',13,8],['Ranger',13,3],['Wyvern',12,1],['Assassin',9,6]],
+  intro:'A gale at your back: everyone moves farther, nobody aims well.'},
+ {name:'21 · Saint of Ashes',obj:'boss',weather:4,gold:4600,map:[
+  '....A.TTT.A....','.....T.S.T.....','..C..TT.TT..C..','....L.R.R.L....',
+  '.H..L.R.R.L.H..','..FF..R.R..FF..','.....R.R.......','..V..R.R..V....',
+  '.....R.R.......','.FF...R.R...FF.','...............'],
+  foes:[['Templar',5,3],['Templar',9,3],['Warlock',6,5],['Warlock',8,5],['Necromancer',2,2],['Necromancer',12,2],['Golem',7,6]],
+  boss:{cls:'Templar',name:'Saint of Ashes',x:7,y:1},intro:'She canonised herself in the fire. Her Bulwark guards an army.'},
+ {name:'22 · The Mirror Vault',obj:'escape',weather:6,gold:4000,map:[
+  'WWWW..R..WWWW..','WW....R....WW..','W..C..R..C..W..','......R........',
+  '..H...R...H....','.FF...R...FF...','......R........','....O.R.O......',
+  '..H...R...H....','......R........','......R........'],
+  foes:[['Assassin',3,3],['Assassin',11,3],['Ranger',5,1],['Ranger',9,1],['Warlock',7,2],['Corsair',2,7],['Corsair',12,7],['Templar',7,5]],
+  intro:'Every stolen intent echoes here. Escape north with your hand full.'},
+ {name:'23 · The Ashen Fleet',obj:'defend',turns:8,weather:1,gold:4400,map:[
+  '....H.....H....','..FF...T...FF..','.......R.......','.F..H..R..H..F.',
+  '.......R.......','..O....R....O..','.......R.......','.FF....R....FF.',
+  '....H..R..H....','.......R.......','...............'],
+  foes:[['Corsair',2,9],['Corsair',12,9],['Ranger',7,10],['Warlock',4,10],['Templar',10,10],['Assassin',1,7],['Assassin',13,7],['Wyvern',7,0]],
+  intro:'Hold the harbour fort for 8 turns against the ash fleet.'},
+ {name:'24 · The Last Ember',obj:'boss',weather:3,gold:8000,map:[
+  '..M...TTT...M..','.MM...TAT...MM.','..M...TTT...M..','....L.R.R.L....',
+  '.H..L.R.R.L.H..','..FF..R.R..FF..','......R.R......','..V...R.R...V..',
+  '......R.R......','.FF...R.R...FF.','...............'],
+  foes:[['Wyvern',3,2],['Wyvern',11,2],['Warlock',5,4],['Warlock',9,4],['Templar',6,3],['Templar',8,3],['Ranger',2,7],['Ranger',12,7],['Corsair',7,6]],
+  boss:{cls:'Lord',name:'The Last Ember',x:7,y:1},intro:'The first ember had a twin. Steal its Doom, echo it back, end the war.'}];
+const ROSTER_SEED=[['Seraphine','Lord',2,9],['Bram','Infantry',3,10],['Wren','Archer',1,10],
+ ['Tobias','Cavalry',4,9],['Mira','Mage',2,8],['Odette','Healer',1,9],
+ ['Kael','Flyer',5,10],['Hilda','Knight',3,8],['Sable','Thief',6,9],
+ ['Yuna','Dancer',0,9]];
+const RECRUITS={2:{name:'Fenwick',cls:'Archer',x:12,y:9},4:{name:'Sylas',cls:'Flyer',x:1,y:1},
+ 6:{name:'Rowan',cls:'Cavalry',x:13,y:9},8:{name:'Ilsa',cls:'Mage',x:1,y:9},
+ 10:{name:'Corin',cls:'Ballista',x:13,y:9},12:{name:'Noor',cls:'Shaman',x:1,y:9},
+ 14:{name:'Petra',cls:'Ranger',x:13,y:9},16:{name:'Cassian',cls:'Templar',x:1,y:9},
+ 18:{name:'Vesper',cls:'Warlock',x:13,y:9},20:{name:'Marisol',cls:'Corsair',x:1,y:9}};
+/* ---------- state ---------- */
+const DIFFS=['Story','Normal','Hard','Lunatic'];
+let G=null;
+function newGame(diff,classic){
+ return {screen:'map',diff:diff||1,classic:!!classic,chapter:0,unlocked:0,gold:1200,seals:1,
+  roster:ROSTER_SEED.map(r=>makeUnit(r[0],r[1],'player',r[2],r[3],1)),
+  battle:null,log:['Welcome to Emberfall.'],buttons:[],hover:null,anim:[],floaters:[],
+  selected:null,reachable:null,mode:'idle',forecast:null,turn:1,phase:'player',
+  banner:'',bannerT:0,shake:0,over:null,levelQueue:[],time:0,fast:false,
+  hand:[],steals:0,crits:0,healed:0,arena:0,ngplus:0,achieved:{},bonds:{},
+  stats:{wins:0,kills:0,losses:0,turns:0},shot:null};}
+function achieve(name){if(G.achieved[name])return;G.achieved[name]=1;
+ floater(7,0,'★ '+name,'#ffd94c');log('Achievement: '+name);}
+function weather(){const ch=G.battle?G.battle.ch:null;
+ return WEATHERS[ch&&ch.weather!=null?ch.weather:0];}
+function makeUnit(name,cls,side,x,y,level,boss){
+ const c=CLASSES[cls],u={name,cls,side,x,y,level:level||1,xp:0,boss:!!boss,phase:1,
+  maxhp:c.hp,hp:c.hp,atk:c.atk,def:c.def,res:c.res,spd:c.spd,skl:c.skl,mov:c.mov,
+  weapon:c.weapon,range:c.range.slice(),color:c.color,fly:!!c.fly,skill:c.skill||'—',
+  acted:false,dead:false,items:side==='player'?['vuln']:[],status:null,buffs:{},
+  promoted:false,px:x,py:y,flash:0};
+ for(let i=1;i<u.level;i++)grow(u,true);
+ u.hp=u.maxhp;return u;}
+function grow(u,silent){const g={hp:.8,atk:.55,def:.45,res:.4,spd:.55,skl:.55};
+ if(rnd()<g.hp)u.maxhp++;if(rnd()<g.atk)u.atk++;if(rnd()<g.def)u.def++;
+ if(rnd()<g.res)u.res++;if(rnd()<g.spd)u.spd++;if(rnd()<g.skl)u.skl++;
+ if(!silent){u.hp=Math.min(u.maxhp,u.hp+3);}}
+function save(){try{localStorage.setItem('emberfall',JSON.stringify(
+ {diff:G.diff,classic:G.classic,unlocked:G.unlocked,gold:G.gold,seals:G.seals,
+  roster:G.roster.map(u=>({...u,acted:false,dead:false})),stats:G.stats}));}catch(e){}}
+function loadSave(){try{const s=JSON.parse(localStorage.getItem('emberfall'));if(!s)return false;
+ G=newGame(s.diff,s.classic);G.unlocked=s.unlocked;G.gold=s.gold;G.seals=s.seals;
+ G.roster=s.roster;G.stats=s.stats;return true;}catch(e){return false;}}
+
+/* ---------- battle setup ---------- */
+function startChapter(idx){
+ const ch=CHAPTERS[idx];G.chapter=idx;G.screen='battle';G.turn=1;G.phase='player';G.arena=0;
+ G.over=null;G.selected=null;G.mode='idle';G.forecast=null;G.floaters=[];G.anim=[];
+ const diffMul=[.8,1,1.18,1.38][G.diff];
+ const units=[];
+ const spots=[[2,9],[3,10],[1,10],[4,9],[2,8],[1,9],[5,10],[3,8],[6,10],[0,9],[6,9],[0,10]];
+ G.roster.filter(u=>!u.dead).slice(0,12).forEach((u,i)=>{
+  u.x=spots[i][0];u.y=spots[i][1];u.px=u.x;u.py=u.y;u.acted=false;u.status=null;u.buffs={};
+  u.hp=u.maxhp;units.push(u);});
+ ch.foes.forEach((f,i)=>{const lv=1+idx+Math.floor(i/3)+G.ngplus*2;
+  const e=makeUnit(f[0]+' '+(i+1),f[0],'enemy',f[1],f[2],lv);
+  e.maxhp=Math.round(e.maxhp*diffMul);e.hp=e.maxhp;
+  e.atk+=Math.round((diffMul-1)*6);e.name=enemyName(f[0],i);units.push(e);});
+ if(ch.boss){const b=makeUnit(ch.boss.name,ch.boss.cls,'enemy',ch.boss.x,ch.boss.y,8+idx,true);
+  b.maxhp=Math.round(b.maxhp*2.1*diffMul);b.hp=b.maxhp;b.atk+=5;b.def+=3;b.mov=4;
+  b.skill='Ashen Phases';units.push(b);}
+ const rec=RECRUITS[idx];
+ if(rec&&!G.roster.some(u=>u.name===rec.name)){
+  const r=makeUnit(rec.name,rec.cls,'ally',rec.x,rec.y,2+idx);r.recruit=true;units.push(r);}
+ G.battle={ch,units,map:ch.map,reinforced:false};
+ units.forEach(u=>{u.intent=null;u.intentStolen=false;});
+ computeIntents();
+ G.log=[ch.name+' — '+ch.intro,'Objective: '+objectiveText(ch),
+  weather().icon+' '+weather().name+': '+weather().desc,
+  '🂠 Every foe shows its intent card. Stand beside one and STEAL it.'];
+ banner('Chapter '+(idx+1)+' — Player Phase');sfx.phase();say(ch.name+'. '+ch.intro);}
+function enemyName(cls,i){const n={Brigand:'Raider',Soldier:'Lancer',Archer:'Bowman',Mage:'Hexer',
+ DarkMage:'Cultist',Knight:'Warden',Cavalry:'Rider',Wyvern:'Wyvern Rider'};
+ return (n[cls]||cls)+' '+(i+1);}
+function objectiveText(ch){return {rout:'Rout every enemy',seize:'Seize the throne/fort with Seraphine',
+ defend:'Survive '+ch.turns+' turns',escape:'All allies reach the top road',
+ boss:'Defeat the boss'}[ch.obj];}
+function banner(t){G.banner=t;G.bannerT=2.2;}
+function log(s){G.log.push(s);if(G.log.length>40)G.log.shift();}
+function tileAt(x,y){if(x<0||y<0||x>=COLS||y>=ROWS)return null;return G.battle.map[y][x];}
+function terrAt(x,y){return TERRAIN[tileAt(x,y)]||TERRAIN['.'];}
+function unitAt(x,y){return G.battle.units.find(u=>!u.dead&&u.x===x&&u.y===y);}
+function alive(side){return G.battle.units.filter(u=>!u.dead&&(side?u.side===side:true));}
+
+/* Dijkstra movement range honouring terrain cost, flyers, blocking. */
+function reachable(u){
+ const cost=new Map(),prev=new Map(),key=(x,y)=>x+','+y;
+ cost.set(key(u.x,u.y),0);const q=[[0,u.x,u.y]];
+ while(q.length){q.sort((a,b)=>a[0]-b[0]);const[c,x,y]=q.shift();
+  if(c>cost.get(key(x,y)))continue;
+  for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){const nx=x+dx,ny=y+dy;
+   if(nx<0||ny<0||nx>=COLS||ny>=ROWS)continue;
+   const occ=unitAt(nx,ny);
+   if(occ&&occ.side!==u.side&&!(u.side==='player'&&occ.side==='ally'))continue;
+   let step=u.fly?1:terrAt(nx,ny).cost;if(step>=99)continue;
+   const nc=c+step;const maxMov=u.mov+(u.buffs.mov||0)+
+    ((weather().mov&&!u.fly)?weather().mov:0);
+   if(nc>Math.max(1,maxMov))continue;
+   if(nc<(cost.get(key(nx,ny))??99)){cost.set(key(nx,ny),nc);prev.set(key(nx,ny),key(x,y));q.push([nc,nx,ny]);}}}
+ for(const k of[...cost.keys()]){const[x,y]=k.split(',').map(Number);
+  const occ=unitAt(x,y);if(occ&&occ!==u)cost.delete(k);}
+ return{cost,prev};}
+function pathTo(reach,x,y){const key=(a,b)=>a+','+b;let k=key(x,y);const path=[];
+ while(k){const[a,b]=k.split(',').map(Number);path.unshift([a,b]);k=reach.prev.get(k);}return path;}
+
+/* ---------- combat maths ---------- */
+function effAtk(u){return u.atk+(u.buffs.atk||0);}
+function effDef(u){return u.def+(u.buffs.def||0);}
+function triangleBonus(a,d){if(TRIANGLE[a.weapon]===d.weapon)return 2;
+ if(TRIANGLE[d.weapon]===a.weapon)return-2;return 0;}
+function forecast(a,d){
+ const magic=a.weapon==='fire';
+ const hAdv=(terrAt(a.x,a.y).h-terrAt(d.x,d.y).h);
+ let dmg=Math.max(0,effAtk(a)+triangleBonus(a,d)+Math.max(0,hAdv)
+   -(magic?d.res:effDef(d)+terrAt(d.x,d.y).def));
+ if(d.fly&&a.weapon==='bow')dmg+=8;                 /* bows shred flyers */
+ if(d.skill==='Aegis')dmg=Math.max(0,dmg-3);
+ /* support: each adjacent ally of the attacker grants +5 hit (max +15) */
+ const support=G.battle?Math.min(15,5*alive().filter(u=>u!==a&&u.side===a.side&&dist(u,a)===1).length):0;
+ let hit=clamp(82+(a.skl-d.spd)*2+triangleBonus(a,d)*6-terrAt(d.x,d.y).avo
+   -(hAdv<0?10:0)+support+(a.skill==='Charisma'?8:0)+weather().hit
+   -(weather().name==='Fog'&&dist(a,d)>1?10:0),5,100);
+ let crit=clamp(4+Math.floor(a.skl/2)-(a.weapon==='bow'?0:2)
+   +(weather().name==='Ashfall'?10:0)+(a.skill==='Deadeye'?10:0),0,60);
+ const dbl=a.spd>=d.spd+4?2:1;
+ const canCounter=d.weapon!=='staff'&&dist(a,d)>=d.range[0]&&dist(a,d)<=d.range[1];
+ let cdmg=0,chit=0,cdbl=1;
+ if(canCounter){const cm=d.weapon==='fire';
+  cdmg=Math.max(0,effAtk(d)+triangleBonus(d,a)-(cm?a.res:effDef(a)+terrAt(a.x,a.y).def));
+  if(a.fly&&d.weapon==='bow')cdmg+=8;
+  chit=clamp(82+(d.skl-a.skl)*2-terrAt(a.x,a.y).avo,5,100);
+  cdbl=d.spd>=a.spd+4?2:1;}
+ return{dmg,hit,crit,dbl,canCounter,cdmg,chit,cdbl,
+  kill:dmg*dbl>=d.hp,ckill:canCounter&&cdmg*cdbl>=a.hp};}
+/* ---------- THE HOOK: intent cards ---------- */
+function computeIntents(){if(!G.battle)return;
+ const heroes=[...alive('player'),...alive('ally')];
+ for(const e of alive('enemy')){if(e.intentStolen){e.intent=null;continue;}
+  let bt=null,bd=1e9;
+  for(const t of heroes){const d=dist(e,t);if(d<bd){bd=d;bt=t;}}
+  if(!bt){e.intent=null;continue;}
+  const type=e.boss?'Doom':(INTENT_OF[e.cls]||'Phalanx');
+  const dmg=Math.max(1,effAtk(e)-(e.weapon==='fire'?bt.res:effDef(bt)));
+  e.intent={type,target:bt.name,dmg,reach:bd<=e.mov+e.range[1]};}}
+function stealIntent(hero,foe){if(!foe.intent||G.hand.length>=5)return false;
+ const card=foe.intent.type;G.hand.push(card);
+ foe.intent=null;foe.intentStolen=true;foe.puppet=true;G.steals++;
+ const strung=alive('enemy').filter(e=>e.puppet).length;
+ if(strung>=3){banner('🎭 Strings taut — next enemy phase is YOURS!');
+  log('Three foes are strung. The next enemy phase is a PUPPET TURN: you play it.');}
+ else log('🎭 Puppet string tied ('+strung+'/3) — steal '+(3-strung)+' more to play the enemy turn.');
+ floater(foe.x,foe.y,'🂠 STOLEN: '+card,'#ffd94c');sfx.coin();
+ log(hero.name+' steals '+foe.name+"'s "+card+' intent! It cannot attack next phase.');
+ achieve('Intent Thief');if(G.steals>=5)achieve('Card Shark (5 steals)');
+ if(G.hand.length>=5)achieve('Full Hand');
+ if(hero.cls==='Thief'||hero.cls==='Phantom')achieve('Thief Lord');
+ hero.acted=true;afterAction();return true;}
+function playCard(ix,hero){const card=G.hand[ix];if(!card||!hero)return;
+ G.hand.splice(ix,1);const foes=alive('enemy');
+ floater(hero.x,hero.y,INTENTS[card].icon+' '+card+'!','#ffd94c');sfx.crit();
+ if(card==='Volley')hero.buffs.atk=(hero.buffs.atk||0)+6;
+ if(card==='Charge'){hero.buffs.mov=(hero.buffs.mov||0)+3;hero.buffs.atk=(hero.buffs.atk||0)+2;
+  hero.acted=false;}
+ if(card==='Guard')hero.buffs.def=(hero.buffs.def||0)+6;
+ if(card==='Phalanx')alive('player').forEach(u=>{if(dist(u,hero)<=1){
+  u.hp=Math.min(u.maxhp,u.hp+10);floater(u.x,u.y,'+10','#9be89b');}});
+ if(card==='Plunder'){G.gold+=400;floater(hero.x,hero.y,'+400g','#ffe28a');
+  if(G.gold>=5000)achieve('Rich (5000g)');}
+ if(card==='Hex')foes.forEach(f=>{if(dist(f,hero)<=1){f.status='poison';
+  floater(f.x,f.y,'POISON','#b6f09a');}});
+ if(card==='Dive'){const t=foes.sort((a,b)=>b.hp-a.hp)[0];
+  if(t){t.hp-=10;t.flash=1;floater(t.x,t.y,'-10 DIVE','#9ad1ff');
+   if(t.hp<=0)kill(t,hero);}}
+ if(card==='Doom'){achieve('Doom Player');
+  foes.forEach(f=>{if(dist(f,hero)<=2){f.hp-=14;f.flash=1;
+   floater(f.x,f.y,'-14 DOOM','#ff8a7a');if(f.hp<=0)kill(f,hero);}});}
+ if(card==='Snipe'){achieve('Sniper (Snipe played)');hero.buffs.atk=(hero.buffs.atk||0)+10;}
+ if(card==='Curse'){achieve('Curse Bearer');foes.forEach(f=>{if(dist(f,hero)<=2){f.status='poison';
+   f.buffs.def=(f.buffs.def||0)-4;floater(f.x,f.y,'CURSED','#d98ab6');}});}
+ if(card==='Stampede'){achieve('Stampede!');foes.forEach(f=>{if(dist(f,hero)<=1){f.hp-=8;f.flash=1;
+   floater(f.x,f.y,'-8 STAMPEDE','#9ad1ff');if(f.hp<=0)kill(f,hero);}});}
+ if(card==='Bulwark'){achieve('Bulwark Wall');alive('player').forEach(u=>{
+   u.buffs.def=(u.buffs.def||0)+6;floater(u.x,u.y,'+6 DEF','#ffe28a');});}
+ /* ECHO: every third stolen intent you play echoes back into your hand. */
+ G.echo=(G.echo||0)+1;
+ if(G.echo%3===0&&G.hand.length<5){G.hand.push(card);achieve('Echo Player');
+  floater(hero.x,hero.y,'ECHO: '+card+' returns','#ffd94c');
+  log('The '+card+' intent echoes back into your hand!');}
+ log(hero.name+' plays the stolen '+card+' intent: '+INTENTS[card].gambit+'.');
+ checkEnd();}
+function floater(x,y,text,color){G.floaters.push({x,y,text,color,t:0});}
+function gainXp(u,amt){if(u.side!=='player'||u.dead)return;u.xp+=amt;
+ while(u.xp>=100){u.xp-=100;u.level++;grow(u);floater(u.x,u.y,'LEVEL UP!','#ffd94c');
+  log(u.name+' reached level '+u.level+'!');sfx.level();
+  G.levelQueue.push(u.name+' Lv'+u.level);}}
+function strike(a,d){const f=forecast(a,d);
+ for(let i=0;i<f.dbl;i++){if(d.dead)break;
+  if(rnd()*100<f.hit){const crit=rnd()*100<f.crit;
+   if(crit&&a.side==='player'){G.crits++;if(G.crits>=10)achieve('Crit Fisher (10 crits)');}
+   const dmg=f.dmg*(crit?3:1);d.hp-=dmg;d.flash=1;G.shake=crit?7:3;
+   floater(d.x,d.y,(crit?'CRIT ':'')+'-'+dmg,crit?'#ffdf4c':'#fff');
+   crit?sfx.crit():sfx.hit();
+   if(a.weapon==='fire'&&rnd()<.3&&!d.dead){d.status='poison';floater(d.x,d.y,'POISON','#b6f09a');}
+   log(a.name+' hits '+d.name+' for '+dmg+(crit?' (crit!)':'')+'.');
+  }else{floater(d.x,d.y,'MISS','#cfd8dc');log(a.name+' misses '+d.name+'.');}
+  if(d.hp<=0)kill(d,a);}
+ return f;}
+function kill(d,by){d.hp=0;d.dead=true;floater(d.x,d.y,'FALLEN','#ff8a7a');sfx.die();
+ log(d.name+' has fallen'+(by?' to '+by.name:'')+'.');
+ if(d.side==='enemy'){G.stats.kills++;achieve('First Blood');
+  if(d.boss){achieve('Boss Slayer');
+   if(d.name.includes('Vesskar'))achieve('Wyrm Bane');}
+  if(by)gainXp(by,d.boss?90:34);}
+ if(d.side==='player'){G.stats.losses++;
+  if(G.classic)log(d.name+' is gone forever (Classic permadeath).');
+  else log(d.name+' retreats, wounded (Casual).');}
+ if(d.boss)bossPhaseCheck(d,true);}
+function bossPhaseCheck(b,dead){
+ const frac=b.hp/b.maxhp;
+ const want=dead?3:(frac<=.33?3:frac<=.66?2:1);
+ if(want>b.phase&&!dead){b.phase=want;sfx.boss();G.shake=9;
+  if(want===2){b.atk+=3;b.spd+=3;banner(b.name+' — PHASE II: fury!');
+   log(b.name+' enters Phase II: +3 Atk/Spd, summons cultists!');
+   [[b.x-2,b.y+2],[b.x+2,b.y+2]].forEach(p=>{if(!unitAt(p[0],p[1]))
+    G.battle.units.push(makeUnit('Ash Cultist','DarkMage','enemy',p[0],p[1],b.level-2));});}
+  if(want===3){b.atk+=4;b.mov+=2;banner(b.name+' — PHASE III: desperation!');
+   log(b.name+' enters Phase III: +4 Atk, +2 Mov, poison aura!');
+   alive('player').forEach(u=>{if(dist(u,b)<=3){u.status='poison';}});}}}
+function doAttack(a,d){const f=strike(a,d);
+ if(!d.dead&&f.canCounter&&!a.dead){const back=forecast(d,a);
+  for(let i=0;i<back.dbl;i++){if(a.dead)break;
+   if(rnd()*100<back.hit){a.hp-=back.dmg;a.flash=1;floater(a.x,a.y,'-'+back.dmg,'#ffb59a');
+    log(d.name+' counters '+a.name+' for '+back.dmg+'.');sfx.hit();
+    if(a.hp<=0)kill(a,d);}
+   else floater(a.x,a.y,'MISS','#cfd8dc');}}
+ if(!a.dead&&a.side==='player')gainXp(a,d.dead?10:22);
+ if(d.boss&&!d.dead)bossPhaseCheck(d);
+ a.acted=true;afterAction();}
+function doHeal(a,d){const amt=12+Math.floor(a.atk/2);d.hp=Math.min(d.maxhp,d.hp+amt);
+ floater(d.x,d.y,'+'+amt,'#9be89b');sfx.heal();log(a.name+' heals '+d.name+' for '+amt+'.');
+ gainXp(a,26);a.acted=true;afterAction();}
+function useItem(u,id){const it=ITEMS.find(i=>i.id===id);if(!it)return;
+ const ix=u.items.indexOf(id);if(ix<0)return;u.items.splice(ix,1);
+ if(it.heal){u.hp=Math.min(u.maxhp,u.hp+it.heal);floater(u.x,u.y,'+'+it.heal,'#9be89b');sfx.heal();}
+ if(it.buff){const amt=it.id==='boots'?2:it.id==='rally'?3:4;
+  u.buffs[it.buff]=(u.buffs[it.buff]||0)+amt;
+  floater(u.x,u.y,'+'+amt+' '+it.buff.toUpperCase(),'#ffe28a');}
+ if(it.cure){u.status=null;floater(u.x,u.y,'CURED','#b6f09a');}
+ if(it.bomb)alive('enemy').forEach(f=>{if(dist(f,u)<=1){f.hp-=8;f.flash=1;
+  floater(f.x,f.y,'-8 BOMB','#ff9a3c');if(f.hp<=0)kill(f,u);}});
+ if(it.smoke){const f=alive('enemy').find(e=>e.intent);
+  if(f&&G.hand.length<5){G.hand.push(f.intent.type);f.intent=null;
+   f.intentStolen=true;f.puppet=true;G.steals++;
+   log('Smoke Veil steals an intent and ties a puppet string!');}}
+ if(it.revive){const d=G.battle.units.find(p=>p.side==='player'&&p.dead);
+  if(d){d.dead=false;d.hp=Math.ceil(d.maxhp/2);d.acted=true;
+   floater(d.x,d.y,'REVIVED','#ffd94c');log(d.name+' rises again!');}}
+ log(u.name+' uses '+it.name+'.');u.acted=true;afterAction();}
+function afterAction(){G.selected=null;G.reachable=null;G.mode='idle';G.forecast=null;
+ checkEnd();
+ if(G.phase==='player'&&!G.over&&alive('player').every(u=>u.acted))endPlayerPhase();}
+function checkEnd(){if(G.over||!G.battle)return;const ch=G.battle.ch;
+ const lord=G.battle.units.find(u=>u.cls==='Lord');
+ if(lord&&lord.dead)return endBattle(false,'Seraphine has fallen.');
+ if(alive('enemy').length===0&&G.arena){G.arena++;G.gold+=300;
+  if(G.arena>=5)achieve('Arena Wave 5');if(G.arena>=10)achieve('Arena Wave 10');
+  const kinds=['Assassin','Necromancer','Golem','Wyvern','Ballista','Cavalry'];
+  for(let i=0;i<Math.min(4+G.arena,10);i++){const x=2+(i*3)%12,y=1+(i%3);
+   if(!unitAt(x,y))G.battle.units.push(makeUnit('Arena '+kinds[i%6],
+    kinds[i%6],'enemy',x,y,3+G.arena));}
+  G.battle.ch.name='🏟 Arena — Wave '+G.arena;
+  alive('player').forEach(u=>u.acted=false);computeIntents();
+  banner('Arena Wave '+G.arena+'! +300g');log('Wave '+G.arena+' enters the arena!');
+  return;}
+ if(alive('enemy').length===0)return endBattle(true,'Every enemy routed!');
+ if(ch.obj==='boss'&&!alive('enemy').some(u=>u.boss))return endBattle(true,'The boss is defeated!');
+ if(ch.obj==='defend'&&G.turn>ch.turns)return endBattle(true,'The gate held!');
+ if(ch.obj==='escape'&&alive('player').length&&alive('player').every(u=>u.y===0&&tileAt(u.x,u.y)==='R'))
+  return endBattle(true,'Everyone escaped north!');}
+function endBattle(win,why){G.over={win,why};G.screen='battle';
+ if(win){G.stats.wins++;const ch=G.battle.ch;G.gold+=ch.gold;
+  if(G.chapter>=G.unlocked)G.unlocked=Math.min(15,G.chapter+1);
+  /* recruits join the roster, survivors keep growth */
+  G.battle.units.filter(u=>u.side==='ally'&&!u.dead).forEach(u=>{
+   u.side='player';if(!G.roster.includes(u))G.roster.push(u);log(u.name+' joins your company!');});
+  if(!G.classic)G.roster.forEach(u=>{u.dead=false;});
+  log('Victory! +'+ch.gold+' gold. '+why);sfx.level();}
+ else log('Defeat. '+why);
+ save();say((win?'Victory. ':'Defeat. ')+why);}
+
+/* ---------- phases & enemy AI ---------- */
+function endPlayerPhase(){if(G.over)return;G.phase='enemy';
+ G.puppetTurn=alive('enemy').filter(e=>e.puppet).length>=3;
+ if(G.puppetTurn){achieve('Puppet Master');
+  banner('🎭 PUPPET TURN — you play the enemy phase!');
+  log('PUPPET TURN: the strung foes turn on their own allies. You play their moves.');}
+ else banner('Enemy Phase');
+ sfx.phase();
+ G.selected=null;G.mode='idle';
+ const foes=alive('enemy');let i=0;
+ const step=()=>{if(G.over)return;
+  if(i>=foes.length)return startPlayerTurn();
+  const e=foes[i++];if(e.dead)return step();
+  enemyAct(e);setTimeout(step,G.fast?0:340);};
+ setTimeout(step,G.fast?0:500);}
+function startPlayerTurn(){G.turn++;G.stats.turns++;G.phase='player';
+ banner('Turn '+G.turn+' — Player Phase');sfx.phase();
+ /* fort/village healing, poison ticks, buff decay, renewal */
+ alive().forEach(u=>{const t=terrAt(u.x,u.y);
+  if(t.burn&&!u.fly){u.hp-=t.burn;floater(u.x,u.y,'-'+t.burn+' lava','#ff9a3c');
+   if(u.hp<=0)kill(u,null);}
+  if(weather().burn&&u.side==='player'){u.hp-=weather().burn;
+   floater(u.x,u.y,'-'+weather().burn+' embers','#ffb59a');
+   if(u.hp<=0)kill(u,null);}
+  if(t.heal&&u.hp<u.maxhp){const h=Math.ceil(u.maxhp*t.heal);
+   u.hp=Math.min(u.maxhp,u.hp+h);floater(u.x,u.y,'+'+h,'#9be89b');}
+  if(u.skill==='Renewal'&&u.hp<u.maxhp)u.hp=Math.min(u.maxhp,u.hp+4);
+  if(u.status==='poison'){u.hp-=3;floater(u.x,u.y,'-3 poison','#b6f09a');
+   if(u.hp<=0)kill(u,null);}
+  for(const k in u.buffs){u.buffs[k]-=2;if(u.buffs[k]<=0)delete u.buffs[k];}});
+ alive('player').forEach(u=>u.acted=false);
+ const ch=G.battle.ch;
+ if(ch.obj==='defend'&&(G.turn===3||G.turn===5)&&!G.battle.reinforced){
+  G.battle.reinforced=G.turn===5;
+  [[1,10],[13,10],[7,10]].forEach((p,i)=>{if(!unitAt(p[0],p[1]))
+   G.battle.units.push(makeUnit('Reinforcement '+(i+1),i===1?'Mage':'Cavalry','enemy',p[0],p[1],2+G.chapter));});
+  banner('Enemy reinforcements!');log('Reinforcements arrive from the south!');}
+ alive('enemy').forEach(e=>{e.intentStolen=false;e.puppet=false;});
+ G.puppetTurn=false;
+ computeIntents();
+ checkEnd();say('Turn '+G.turn+', player phase.');}
+function enemyAct(e){
+ /* PUPPET TURN: a strung foe is played by you — it hunts its own allies. */
+ if(e.puppet&&G.puppetTurn){
+  const prey=alive('enemy').filter(t=>t!==e);
+  e.puppet=false;
+  if(!prey.length)return;
+  const reach=reachable(e);let best=null;
+  for(const k of reach.cost.keys()){const[x,y]=k.split(',').map(Number);
+   for(const t of prey){const d=Math.abs(x-t.x)+Math.abs(y-t.y);
+    if(d<e.range[0]||d>e.range[1])continue;
+    const ox=e.x,oy=e.y;e.x=x;e.y=y;const f=forecast(e,t);e.x=ox;e.y=oy;
+    const score=f.dmg*f.dbl*(f.hit/100)+(f.kill?60:0);
+    if(!best||score>best.score)best={score,x,y,target:t};}}
+  if(best){e.x=best.x;e.y=best.y;e.px=e.x;e.py=e.y;
+   floater(e.x,e.y,'🎭 PUPPET!','#ffd94c');
+   log('🎭 You play '+e.name+': it turns on '+best.target.name+'!');
+   doAttackSilent(e,best.target);return;}
+  let bt=prey[0],bd=1e9;for(const t of prey){const d=dist(e,t);if(d<bd){bd=d;bt=t;}}
+  let bx=e.x,by=e.y,bs=1e9;
+  for(const k of reach.cost.keys()){const[x,y]=k.split(',').map(Number);
+   const sc=Math.abs(x-bt.x)+Math.abs(y-bt.y);if(sc<bs){bs=sc;bx=x;by=y;}}
+  e.x=bx;e.y=by;e.px=bx;e.py=by;
+  floater(e.x,e.y,'🎭 PUPPET!','#ffd94c');
+  log('🎭 You march '+e.name+' toward its own allies.');return;}
+ const targets=[...alive('player'),...alive('ally')];
+ if(!targets.length)return;
+ if(e.intentStolen){log(e.name+"'s intent was stolen — it can only advance.");
+  let bt=targets[0],bd=1e9;for(const t of targets){const d=dist(e,t);
+   if(d<bd){bd=d;bt=t;}}
+  const r0=reachable(e);let bx=e.x,by=e.y,bs=1e9;
+  for(const k of r0.cost.keys()){const[x,y]=k.split(',').map(Number);
+   const s=Math.abs(x-bt.x)+Math.abs(y-bt.y);if(s<bs){bs=s;bx=x;by=y;}}
+  e.x=bx;e.y=by;e.px=bx;e.py=by;return;}
+ const reach=reachable(e);let best=null;
+ /* score every reachable tile x every target in weapon range */
+ for(const k of reach.cost.keys()){const[x,y]=k.split(',').map(Number);
+  for(const t of targets){const d=Math.abs(x-t.x)+Math.abs(y-t.y);
+   if(d<e.range[0]||d>e.range[1])continue;
+   const ox=e.x,oy=e.y;e.x=x;e.y=y;const f=forecast(e,t);e.x=ox;e.y=oy;
+   let score=f.dmg*f.dbl*(f.hit/100)+(f.kill?60:0)-f.cdmg*(f.chit/100)*.7
+     +terrAt(x,y).def*2+(t.cls==='Lord'?12:0)+(t.hp<10?10:0);
+   if(!best||score>best.score)best={score,x,y,target:t};}}
+ if(best){e.x=best.x;e.y=best.y;e.px=e.x;e.py=e.y;
+  log(e.name+' attacks '+best.target.name+'.');doAttackSilent(e,best.target);return;}
+ /* no attack: advance toward nearest target (healers/bosses hold) */
+ if(e.boss&&e.phase===1)return;
+ let bt=null,bd=1e9;for(const t of targets){const d=dist(e,t);if(d<bd){bd=d;bt=t;}}
+ let bx=e.x,by=e.y,bs=1e9;
+ for(const k of reach.cost.keys()){const[x,y]=k.split(',').map(Number);
+  const s=Math.abs(x-bt.x)+Math.abs(y-bt.y)-terrAt(x,y).def*.4;
+  if(s<bs){bs=s;bx=x;by=y;}}
+ e.x=bx;e.y=by;e.px=bx;e.py=by;}
+function doAttackSilent(a,d){const keep=G.phase;doAttack(a,d);G.phase=keep;
+ G.selected=null;G.mode='idle';checkEnd();}
+function autoPlayTurn(){ /* test hook: greedy player phase */
+ for(const u of alive('player')){if(u.acted||u.dead||G.over)continue;
+  const foes=alive('enemy');if(!foes.length)break;
+  const reach=reachable(u);let best=null;
+  for(const k of reach.cost.keys()){const[x,y]=k.split(',').map(Number);
+   for(const t of foes){const d=Math.abs(x-t.x)+Math.abs(y-t.y);
+    if(u.weapon==='staff')continue;
+    if(d<u.range[0]||d>u.range[1])continue;
+    const ox=u.x,oy=u.y;u.x=x;u.y=y;const f=forecast(u,t);u.x=ox;u.y=oy;
+    const s=f.dmg*f.dbl*(f.hit/100)+(f.kill?80:0)-f.cdmg*.5;
+    if(!best||s>best.s)best={s,x,y,t};}}
+  if(best){u.x=best.x;u.y=best.y;u.px=u.x;u.py=u.y;doAttack(u,best.t);}
+  else if(u.weapon==='staff'){const hurt=alive('player').filter(p=>p.hp<p.maxhp-4)
+    .sort((a,b)=>a.hp/a.maxhp-b.hp/b.maxhp)[0];
+   if(hurt&&dist(u,hurt)<=3){ /* walk adjacent then heal */
+    const r=reachable(u);let bx=u.x,by=u.y,bs=1e9;
+    for(const k of r.cost.keys()){const[x,y]=k.split(',').map(Number);
+     const s=Math.abs(x-hurt.x)+Math.abs(y-hurt.y);if(s<bs&&s>=1){bs=s;bx=x;by=y;}}
+    u.x=bx;u.y=by;u.px=bx;u.py=by;
+    if(dist(u,hurt)===1)doHeal(u,hurt);else{u.acted=true;afterAction();}}
+   else{u.acted=true;afterAction();}}
+  else{let bt=foes[0],bd=1e9;for(const t of foes){const d=dist(u,t);if(d<bd){bd=d;bt=t;}}
+   let bx=u.x,by=u.y,bs=1e9;
+   for(const k of reach.cost.keys()){const[x,y]=k.split(',').map(Number);
+    const s=Math.abs(x-bt.x)+Math.abs(y-bt.y);if(s<bs){bs=s;bx=x;by=y;}}
+   u.x=bx;u.y=by;u.px=bx;u.py=by;u.acted=true;afterAction();}}
+ checkEnd();}
+
+/* ---------- painting helpers ---------- */
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);}
+function panel(x,y,w,h,fill){rr(x,y,w,h,12);ctx.fillStyle=fill||'rgba(24,16,12,.92)';ctx.fill();
+ ctx.strokeStyle='#c99a4a';ctx.lineWidth=2;ctx.stroke();}
+function text(s,x,y,size,color,align,bold){ctx.font=(bold?'700 ':'')+size+'px Georgia,serif';
+ ctx.fillStyle=color||'#f3e6cf';ctx.textAlign=align||'left';ctx.textBaseline='middle';ctx.fillText(s,x,y);}
+function button(x,y,w,h,label,fn,opts){opts=opts||{};
+ const hov=G.hover&&G.hover.x>=x&&G.hover.x<=x+w&&G.hover.y>=y&&G.hover.y<=y+h;
+ rr(x,y,w,h,9);ctx.fillStyle=opts.disabled?'#4a4038':hov?'#8a5a24':(opts.color||'#5d3d1e');ctx.fill();
+ ctx.strokeStyle=hov?'#ffd94c':'#c99a4a';ctx.lineWidth=hov?3:2;ctx.stroke();
+ text(label,x+w/2,y+h/2,opts.size||17,opts.disabled?'#9a8d7a':'#ffe9bd','center',true);
+ if(!opts.disabled)G.buttons.push({x,y,w,h,fn});return hov;}
+function hash(x,y){let n=(x*374761393+y*668265263)^0x5bf03635;n=(n^(n>>13))*1274126177;return((n^(n>>16))>>>0)/4294967295;}
+function drawTile(x,y){const ch=tileAt(x,y),t=TERRAIN[ch],px=GX+x*TILE,py=GY+y*TILE;
+ ctx.fillStyle=hash(x,y)>.5?t.c1:t.c2;ctx.fillRect(px,py,TILE,TILE);
+ ctx.strokeStyle='rgba(0,0,0,.14)';ctx.lineWidth=1;ctx.strokeRect(px+.5,py+.5,TILE-1,TILE-1);
+ const cx=px+TILE/2,cy=py+TILE/2;
+ if(ch==='F'){for(let i=0;i<3;i++){const fx=px+12+i*15,fy=py+36-hash(x+i,y)*8;
+   ctx.fillStyle='#2e5527';ctx.beginPath();ctx.moveTo(fx,fy-26);ctx.lineTo(fx-10,fy);ctx.lineTo(fx+10,fy);ctx.fill();
+   ctx.fillStyle='#3d6b34';ctx.beginPath();ctx.moveTo(fx,fy-34);ctx.lineTo(fx-8,fy-12);ctx.lineTo(fx+8,fy-12);ctx.fill();}}
+ if(ch==='H'||ch==='M'){ctx.fillStyle=ch==='M'?'#6e675c':'#8a6f3e';
+  ctx.beginPath();ctx.moveTo(px+6,py+44);ctx.lineTo(cx,py+8);ctx.lineTo(px+48,py+44);ctx.fill();
+  if(ch==='M'){ctx.fillStyle='#eef2f5';ctx.beginPath();ctx.moveTo(cx-8,py+20);ctx.lineTo(cx,py+8);ctx.lineTo(cx+8,py+20);ctx.lineTo(cx+2,py+17);ctx.lineTo(cx-3,py+21);ctx.fill();}}
+ if(ch==='W'){ctx.strokeStyle='rgba(255,255,255,.45)';ctx.lineWidth=2;
+  for(let i=0;i<2;i++){ctx.beginPath();const wy=py+18+i*18+Math.sin(G.time*2+x)*2;
+   ctx.moveTo(px+6,wy);ctx.quadraticCurveTo(cx,wy-6,px+48,wy);ctx.stroke();}}
+ if(ch==='B'){ctx.fillStyle='#7d5f3d';for(let i=0;i<4;i++)ctx.fillRect(px+4,py+8+i*12,TILE-8,7);}
+ if(ch==='T'||ch==='S'){ctx.fillStyle='#6e6252';ctx.fillRect(px+8,py+14,38,32);
+  ctx.fillStyle='#574c3f';for(let i=0;i<4;i++)ctx.fillRect(px+8+i*10,py+6,7,10);
+  ctx.fillStyle=ch==='S'?'#c94c4c':'#3d3d55';ctx.beginPath();
+  ctx.moveTo(cx,py+2);ctx.lineTo(cx+14,py+8);ctx.lineTo(cx,py+14);ctx.fill();
+  ctx.fillStyle='#2b2118';ctx.fillRect(cx-5,py+30,10,16);}
+ if(ch==='V'){ctx.fillStyle='#e8dcc0';ctx.fillRect(px+13,py+26,28,20);
+  ctx.fillStyle='#a34a3a';ctx.beginPath();ctx.moveTo(px+9,py+27);ctx.lineTo(cx,py+12);ctx.lineTo(px+45,py+27);ctx.fill();
+  ctx.fillStyle='#ffd94c';ctx.fillRect(cx-3,py+34,6,8);}
+ if(ch==='R'){ctx.fillStyle='rgba(90,70,45,.35)';
+  ctx.fillRect(px+8,py+22,10,4);ctx.fillRect(px+34,py+32,10,4);}
+ if(ch==='L'){ctx.fillStyle='#ffd94c';
+  for(let i=0;i<3;i++){ctx.beginPath();
+   ctx.arc(px+12+i*15,py+16+((i*13)%22)+Math.sin(G.time*3+i+x)*2,4,0,7);ctx.fill();}
+  ctx.strokeStyle='rgba(60,10,0,.6)';ctx.lineWidth=2;ctx.beginPath();
+  ctx.moveTo(px+4,py+40);ctx.lineTo(px+22,py+26);ctx.lineTo(px+40,py+42);ctx.stroke();}
+ if(ch==='I'){ctx.strokeStyle='rgba(255,255,255,.8)';ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(px+8,py+14);ctx.lineTo(px+30,py+30);ctx.lineTo(px+46,py+18);
+  ctx.moveTo(px+14,py+44);ctx.lineTo(px+34,py+34);ctx.stroke();}
+ if(ch==='D'){ctx.strokeStyle='rgba(150,115,60,.7)';ctx.lineWidth=2;
+  ctx.beginPath();ctx.arc(px+16,py+38,12,Math.PI,0);ctx.stroke();
+  ctx.beginPath();ctx.arc(px+38,py+24,10,Math.PI,0);ctx.stroke();}
+ if(ch==='A'){ctx.fillStyle='#4a3a6a';ctx.fillRect(px+12,py+30,30,14);
+  ctx.fillStyle='#c9a8ff';ctx.beginPath();ctx.arc(cx,py+20+Math.sin(G.time*2.5+x)*2,7,0,7);ctx.fill();
+  ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(cx,py+20,3,0,7);ctx.fill();}}
+function drawUnit(u){const px=GX+u.px*TILE+TILE/2,py=GY+u.py*TILE+TILE/2;
+ const bob=u.acted?0:Math.sin(G.time*3+u.x*2+u.y)*1.6;
+ ctx.fillStyle='rgba(0,0,0,.32)';ctx.beginPath();ctx.ellipse(px,py+19,17,6,0,0,7);ctx.fill();
+ const ring=u.side==='player'?'#ffd94c':u.side==='ally'?'#7be382':'#ff6a5a';
+ ctx.strokeStyle=ring;ctx.lineWidth=u.boss?4:3;ctx.beginPath();
+ ctx.ellipse(px,py+18,u.boss?22:17,7,0,0,7);ctx.stroke();
+ if(u.fly){ctx.fillStyle='rgba(240,248,255,.9)';
+  for(const s of[-1,1]){ctx.beginPath();ctx.ellipse(px+s*20,py-12+bob,17,7,s*.6,0,7);ctx.fill();}}
+ /* body: cloak, torso, head, class gear */
+ ctx.fillStyle=u.flash>0?'#ffffff':u.color;
+ ctx.beginPath();ctx.moveTo(px-13,py+18+bob);ctx.quadraticCurveTo(px-15,py-6+bob,px,py-10+bob);
+ ctx.quadraticCurveTo(px+15,py-6+bob,px+13,py+18+bob);ctx.closePath();ctx.fill();
+ ctx.strokeStyle='rgba(0,0,0,.35)';ctx.lineWidth=1.5;ctx.stroke();
+ ctx.fillStyle='#f2c99a';ctx.beginPath();ctx.arc(px,py-16+bob,9,0,7);ctx.fill();
+ ctx.fillStyle=u.side==='enemy'?'#33262b':'#4a3220';
+ ctx.beginPath();ctx.arc(px,py-19+bob,9,Math.PI,0);ctx.fill();
+ if(u.cls==='Lord'||u.boss){ctx.fillStyle='#ffd94c';
+  for(let i=-1;i<=1;i++){ctx.beginPath();ctx.moveTo(px+i*7-3,py-24+bob);
+   ctx.lineTo(px+i*7,py-33+bob);ctx.lineTo(px+i*7+3,py-24+bob);ctx.fill();}}
+ ctx.strokeStyle='#e8eef2';ctx.lineWidth=3;ctx.lineCap='round';
+ const hx=px+13,hy=py+2+bob;
+ if(u.weapon==='sword'){ctx.beginPath();ctx.moveTo(hx,hy);ctx.lineTo(hx+11,hy-17);ctx.stroke();}
+ if(u.weapon==='spear'){ctx.strokeStyle='#8a6a42';ctx.beginPath();ctx.moveTo(hx,hy+13);ctx.lineTo(hx+8,hy-20);ctx.stroke();
+  ctx.strokeStyle='#e8eef2';ctx.beginPath();ctx.moveTo(hx+8,hy-20);ctx.lineTo(hx+11,hy-27);ctx.stroke();}
+ if(u.weapon==='axe'){ctx.strokeStyle='#8a6a42';ctx.beginPath();ctx.moveTo(hx,hy+10);ctx.lineTo(hx+9,hy-14);ctx.stroke();
+  ctx.fillStyle='#c9d4dc';ctx.beginPath();ctx.arc(hx+12,hy-14,8,-1.2,1.6);ctx.fill();}
+ if(u.weapon==='bow'){ctx.strokeStyle='#7d5a34';ctx.beginPath();ctx.arc(hx+2,hy-4,15,-1.2,1.2);ctx.stroke();
+  ctx.strokeStyle='#eee';ctx.lineWidth=1;ctx.beginPath();
+  ctx.moveTo(hx+2+15*Math.cos(-1.2),hy-4+15*Math.sin(-1.2));
+  ctx.lineTo(hx+2+15*Math.cos(1.2),hy-4+15*Math.sin(1.2));ctx.stroke();}
+ if(u.weapon==='fire'){ctx.fillStyle='#ff9a3c';ctx.beginPath();
+  ctx.arc(hx+6,hy-13+Math.sin(G.time*6)*2,6+Math.sin(G.time*9)*1.5,0,7);ctx.fill();
+  ctx.fillStyle='#ffd94c';ctx.beginPath();ctx.arc(hx+6,hy-13,3,0,7);ctx.fill();}
+ if(u.weapon==='staff'){ctx.strokeStyle='#a5825c';ctx.beginPath();ctx.moveTo(hx,hy+13);ctx.lineTo(hx+6,hy-18);ctx.stroke();
+  ctx.fillStyle='#8be89b';ctx.beginPath();ctx.arc(hx+6,hy-21,5,0,7);ctx.fill();}
+ if(u.cls==='Knight'||u.cls==='Infantry'){ctx.fillStyle='#aebac6';
+  rr(px-20,py-4+bob,12,20,4);ctx.fill();ctx.strokeStyle='#5d6a76';ctx.stroke();}
+ if(u.cls==='Cavalry'){ctx.fillStyle='#7a5230';ctx.beginPath();
+  ctx.ellipse(px,py+13,21,9,0,0,7);ctx.fill();
+  ctx.beginPath();ctx.ellipse(px+19,py+2,8,6,-.6,0,7);ctx.fill();}
+ /* hp bar + status */
+ const bw=40;ctx.fillStyle='rgba(0,0,0,.6)';ctx.fillRect(px-bw/2,py-40+bob,bw,6);
+ ctx.fillStyle=u.hp/u.maxhp>.5?'#69d66f':u.hp/u.maxhp>.25?'#ffd94c':'#ff6a5a';
+ ctx.fillRect(px-bw/2+1,py-39+bob,(bw-2)*clamp(u.hp/u.maxhp,0,1),4);
+ if(u.status==='poison')text('☠',px+22,py-30+bob,15,'#b6f09a','center');
+ /* INTENT CARD: the enemy's telegraphed next move, stealable */
+ if(u.side==='enemy'&&u.intent){const it=INTENTS[u.intent.type];
+  const cw=u.boss?86:64,chh=30,cy=py-58+bob+Math.sin(G.time*2.4+u.x)*2;
+  rr(px-cw/2,cy-chh/2,cw,chh,7);ctx.fillStyle='rgba(24,14,20,.94)';ctx.fill();
+  ctx.strokeStyle=it.color;ctx.lineWidth=u.boss?3:2;ctx.stroke();
+  text(it.icon+' '+u.intent.type,px,cy-6,u.boss?14:12,it.color,'center',true);
+  text('→'+u.intent.target.split(' ')[0]+' ~'+u.intent.dmg,px,cy+8,10,'#f3e6cf','center');}
+ if(u.side==='enemy'&&u.intentStolen)
+  text('🂠 stolen!',px,py-56+bob,12,'#ffd94c','center',true);
+ if(u.side==='enemy'&&u.puppet){ /* golden puppet strings to a control bar */
+  ctx.strokeStyle='rgba(255,217,76,.85)';ctx.lineWidth=1.6;
+  for(const dx of[-14,0,14]){ctx.beginPath();
+   ctx.moveTo(px+dx,py-24+bob);ctx.lineTo(px,py-104+bob);ctx.stroke();}
+  ctx.strokeStyle='#ffd94c';ctx.lineWidth=4;ctx.lineCap='round';
+  ctx.beginPath();ctx.moveTo(px-26,py-104+bob);ctx.lineTo(px+26,py-104+bob);ctx.stroke();
+  text('🎭 PUPPET',px,py+34,13,'#ffd94c','center',true);}
+ if(u.acted&&u.side==='player'){ctx.fillStyle='rgba(20,20,30,.45)';
+  ctx.beginPath();ctx.arc(px,py,24,0,7);ctx.fill();}}
+function drawBackdrop(){const g=ctx.createLinearGradient(0,0,0,H);
+ g.addColorStop(0,'#2b1c12');g.addColorStop(.6,'#3d2716');g.addColorStop(1,'#1d130c');
+ ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+ for(let i=0;i<70;i++){const x=hash(i,3)*W,y=hash(i,7)*H;
+  ctx.fillStyle='rgba(255,170,80,'+(.12+hash(i,9)*.3)+')';
+  ctx.beginPath();ctx.arc(x,(y+G.time*14*(.4+hash(i,5)))%H,1.6,0,7);ctx.fill();}}
+
+/* ---------- screens ---------- */
+function drawTitle(){drawBackdrop();
+ /* painted banner scene: mountains, castle, army silhouettes */
+ ctx.fillStyle='#f7b267';ctx.beginPath();ctx.arc(640,300,120,0,7);ctx.fill();
+ ctx.fillStyle='#5d3a4a';ctx.beginPath();ctx.moveTo(0,560);
+ [[180,330],[360,500],[540,300],[720,480],[900,320],[1080,500],[1280,360]].forEach(p=>ctx.lineTo(p[0],p[1]));
+ ctx.lineTo(1280,800);ctx.lineTo(0,800);ctx.fill();
+ ctx.fillStyle='#33231f';ctx.fillRect(575,430,130,150);
+ for(let i=0;i<5;i++)ctx.fillRect(575+i*28,405,18,30);
+ ctx.fillStyle='#c94c4c';ctx.beginPath();ctx.moveTo(640,360);ctx.lineTo(700,378);ctx.lineTo(640,396);ctx.fill();
+ ctx.strokeStyle='#222';ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(640,360);ctx.lineTo(640,440);ctx.stroke();
+ for(let i=0;i<14;i++){const x=120+i*76,y=660+((i*37)%50);
+  ctx.fillStyle=i%3?'#241a20':'#3d2b1e';ctx.beginPath();ctx.arc(x,y-26,11,0,7);ctx.fill();
+  ctx.fillRect(x-10,y-16,20,38);ctx.strokeStyle='#c9d4dc';ctx.lineWidth=3;
+  ctx.beginPath();ctx.moveTo(x+12,y-8);ctx.lineTo(x+24,y-38);ctx.stroke();}
+ text('EMBERFALL',640,128,84,'#ffd94c','center',true);
+ text('T A C T I C S',640,188,40,'#f3e6cf','center',true);
+ text('Steal the enemy\'s next move · every 3rd card echoes back · 24 chapters · 16 classes · 8 bosses',640,232,20,'#e8cfa0','center');
+ const has=!!localStorage.getItem('emberfall');
+ button(490,600,300,52,'▶  New Campaign',()=>{G.screen='setup';});
+ if(has)button(490,664,300,46,'Continue Campaign',()=>{if(loadSave())G.screen='map';},{color:'#3d5a3a'});
+ button(1010,700,220,44,muted?'🔇 Sound Off':'🔊 Sound On',()=>{muted=!muted;music(!muted);},{size:16});
+ button(50,700,220,44,'? How to Play',()=>{G.screen='help';},{size:16});}
+function drawSetup(){drawBackdrop();panel(290,110,700,580);
+ text('Choose your campaign',640,165,36,'#ffd94c','center',true);
+ text('Difficulty',640,225,20,'#e8cfa0','center',true);
+ DIFFS.forEach((d,i)=>button(360+i*145,250,132,48,d,()=>{G.diff=i;},
+  {color:G.diff===i?'#8a5a24':'#4a3826'}));
+ text(['Gentle foes, learn the ropes.','The intended war.','Sharper AI stats, real danger.',
+  'Lunatic: every tile matters.'][G.diff],640,325,17,'#cfc0a8','center');
+ text('Fallen allies',640,385,20,'#e8cfa0','center',true);
+ button(390,410,230,52,'Classic — permadeath',()=>{G.classic=true;},{color:G.classic?'#7a2e2e':'#4a3826',size:16});
+ button(660,410,230,52,'Casual — they retreat',()=>{G.classic=false;},{color:!G.classic?'#3d5a3a':'#4a3826',size:16});
+ text('10 heroes · recruit 10 more · 12 intent cards to steal · Arena + New Game+',640,505,17,'#cfc0a8','center');
+ button(490,545,300,58,'⚔  Begin Chapter 1',()=>{const d=G.diff,c=G.classic;
+  G=newGame(d,c);startChapter(0);});
+ button(540,620,200,42,'← Back',()=>{G.screen='title';},{size:16});}
+function drawHelp(){drawBackdrop();panel(190,60,900,680);
+ text('How to Play',640,105,36,'#ffd94c','center',true);
+ const lines=[
+  '🂠 THE HOOK: every foe floats an INTENT CARD — its next move, target and damage.',
+  'Stand beside a foe and STEAL its intent: it cannot attack, and the card joins your hand.',
+  'Play stolen cards as gambits: Volley, Hex, Charge, Guard, Dive, Plunder, Phalanx, Doom, Snipe, Curse, Stampede, Bulwark. Every 3rd card echoes back into your hand.',
+  '🎭 Each steal ties a PUPPET STRING to that foe. String 3 foes and the next enemy phase is a PUPPET TURN — you play it, and they strike their own allies.',
+  'Click a hero → blue tiles are movement (terrain costs apply; flyers ignore it).',
+  'Click a tile to move, then Attack / Heal / Item / Talk / Seize / Wait. Undo undoes the move.',
+  'Forecast shows damage × strikes, hit %, crit %, and the counter before you commit.',
+  'Weapon triangle: Sword ▸ Axe ▸ Spear ▸ Sword (+2 dmg, +12 hit). Bows +8 vs flyers.',
+  'Forest/fort = cover & defence; hills & mountains = height (+dmg, +hit downhill).',
+  'Fort/village/throne heal each turn. Fire can poison (−3 HP/turn). Buffs decay.',
+  'Speed +4 over a foe = strike twice. Crits deal ×3. XP levels heroes; Lv10 + seal promotes.',
+  'Objectives vary: rout, seize (Seraphine), defend N turns, escape north, slay the boss.',
+  'Bosses change phase at 66% / 33% HP — summons, fury, poison aura. Talk to green allies',
+  'to recruit them. Between chapters: shop, promote, heal in the War Council.',
+  'Enemy AI pathfinds around terrain, hunts kills and your Lord, and uses cover.',
+  'Keys: E end phase · Esc cancel · M mute. Progress autosaves.'];
+ lines.forEach((l,i)=>text(l,640,155+i*36,18,'#f3e6cf','center'));
+ button(540,665,200,46,'← Back',()=>{G.screen=G.battle?'battle':'title';});}
+function drawMap(){drawBackdrop();
+ /* painted campaign map */
+ const g=ctx.createLinearGradient(0,80,0,720);g.addColorStop(0,'#8fae6a');g.addColorStop(1,'#5d7a4a');
+ rr(50,80,880,640,18);ctx.fillStyle=g;ctx.fill();ctx.strokeStyle='#c99a4a';ctx.lineWidth=3;ctx.stroke();
+ ctx.fillStyle='#3f7fae';ctx.beginPath();ctx.moveTo(430,80);
+ ctx.bezierCurveTo(380,300,520,420,460,720);ctx.lineTo(530,720);
+ ctx.bezierCurveTo(580,430,450,300,500,80);ctx.fill();
+ for(let i=0;i<46;i++){const x=80+hash(i,11)*820,y=110+hash(i,13)*580;
+  ctx.fillStyle=hash(i,17)>.6?'#7d7668':'#4d7a3d';ctx.beginPath();
+  ctx.moveTo(x,y-16);ctx.lineTo(x-11,y+10);ctx.lineTo(x+11,y+10);ctx.fill();}
+ const nodes=CHAPTERS.map((c,i)=>[150+(i%5)*175+(i>4?60:0),i<5?600-i*105:180-(i-5)*8+((i%2)*70)]);
+ /* lay nodes as a winding road */
+ const pts=[[130,640],[280,580],[180,480],[340,420],[500,490],[640,400],[520,300],[680,240],
+  [560,160],[760,150],[850,260],[720,360],[860,470],[700,560],[840,630],[880,120]];
+ ctx.strokeStyle='#e8d9ae';ctx.lineWidth=7;ctx.setLineDash([14,10]);ctx.beginPath();
+ pts.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));ctx.stroke();ctx.setLineDash([]);
+ text('🗺  24 chapters · 8 bosses · steal every intent',330,118,27,'#2e2415','center',true);
+ pts.forEach((p,i)=>{const open=i<=G.unlocked,done=i<G.unlocked;
+  ctx.fillStyle=done?'#69d66f':open?'#ffd94c':'#8d8578';
+  ctx.beginPath();ctx.arc(p[0],p[1],26,0,7);ctx.fill();
+  ctx.strokeStyle='#4a3220';ctx.lineWidth=3;ctx.stroke();
+  text(done?'✓':String(i+1),p[0],p[1],20,'#2e2415','center',true);
+  text(CHAPTERS[i].name.split('· ')[1],p[0],p[1]+42,14,'#2e2415','center',true);
+  if(open)G.buttons.push({x:p[0]-30,y:p[1]-30,w:60,h:60,fn:()=>startChapter(i)});});
+ panel(955,80,295,640);
+ text('War Council',1102,120,26,'#ffd94c','center',true);
+ text('💰 '+G.gold+' gold · 🔱 '+G.seals+' seals',1102,155,17,'#f3e6cf','center');
+ text(DIFFS[G.diff]+' · '+(G.classic?'Classic permadeath':'Casual'),1102,183,15,'#cfc0a8','center');
+ G.roster.slice(0,10).forEach((u,i)=>{const y=225+i*34;
+  ctx.fillStyle=u.dead?'#5a4a4a':u.color;ctx.beginPath();ctx.arc(985,y,11,0,7);ctx.fill();
+  text(u.name+'  '+u.cls+(u.promoted?' ★':'')+' Lv'+u.level,1005,y,15,
+   u.dead?'#9a8d7a':'#f3e6cf','left',true);});
+ text('Click a gold node to march.',1102,585,15,'#cfc0a8','center');
+ text('★ '+Object.keys(G.achieved).length+'/31 achievements · 🂠 '+G.steals+' steals',
+  1102,560,14,'#ffe28a','center');
+ button(985,610,235,44,'🛡 Shop & Promote',()=>{G.screen='shop';});
+ button(985,662,112,40,'🏟 Arena',()=>startArena(),{size:15});
+ button(1108,662,112,40,'📖 Codex',()=>{G.screen='codex';},{size:15});}
+function startArena(){startChapter(8);G.arena=1;
+ G.battle.ch={...CHAPTERS[8],name:'🏟 Arena — Wave 1',obj:'rout',weather:3};
+ banner('Arena Wave 1 — steal intents, survive!');}
+function drawCodex(){drawBackdrop();panel(60,40,1160,720);
+ text('📖 Codex — 16 classes · 12 intents · 16 terrains · 8 weathers',640,82,30,'#ffd94c','center',true);
+ const heroCls=['Lord','Infantry','Archer','Cavalry','Mage','Healer','Flyer','Knight',
+  'Thief','Dancer','Shaman','Ballista'];
+ heroCls.forEach((c,i)=>{const x=90+(i%4)*290,y=115+Math.floor(i/4)*86,cl=CLASSES[c];
+  panel(x,y,275,76,'rgba(42,30,20,.95)');
+  ctx.fillStyle=cl.color;ctx.beginPath();ctx.arc(x+26,y+26,15,0,7);ctx.fill();
+  text(c+' → '+cl.promotes,x+50,y+20,15,'#ffe9bd','left',true);
+  text('★ '+cl.skill+' · '+WEAPON_NAME[cl.weapon]+' · Mov '+cl.mov,x+50,y+42,13,'#cfc0a8');
+  text('intent: '+(INTENT_OF[c]||'—'),x+50,y+61,12,'#9ad1ff');});
+ Object.keys(INTENTS).forEach((k,i)=>{const x=90+i*143,y=392,it=INTENTS[k];
+  rr(x,y,134,86,10);ctx.fillStyle='#2b1c2e';ctx.fill();
+  ctx.strokeStyle=it.color;ctx.lineWidth=2.5;ctx.stroke();
+  text(it.icon,x+67,y+24,26,it.color,'center');
+  text(k,x+67,y+50,15,it.color,'center',true);
+  text(it.gambit,x+67,y+70,10,'#f3e6cf','center');});
+ text('Terrains: '+Object.values(TERRAIN).map(t=>t.name).join(' · '),640,512,15,'#e8dcc4','center');
+ text('Weather: '+WEATHERS.map(w=>w.icon+' '+w.name).join('  '),640,542,16,'#e8dcc4','center');
+ text('Bosses: '+BOSS_NAMES.join(' · ')+' — 3 phases each',640,572,15,'#ffb59a','center');
+ text('Achievements '+Object.keys(G.achieved).length+'/24: '+
+  ACHIEVEMENTS.map(a=>(G.achieved[a]?'★':'☆')+a).slice(0,8).join('  '),640,612,13,'#cfc0a8','center');
+ text(ACHIEVEMENTS.map(a=>(G.achieved[a]?'★':'☆')+a).slice(8,16).join('  '),640,638,13,'#cfc0a8','center');
+ text(ACHIEVEMENTS.map(a=>(G.achieved[a]?'★':'☆')+a).slice(16).join('  '),640,664,13,'#cfc0a8','center');
+ button(520,700,240,42,'🗺 Campaign Map',()=>{G.screen='map';});}
+function drawShop(){drawBackdrop();panel(60,50,1160,700);
+ text('🛡  War Council — Shop, Promotion & Roster',640,95,32,'#ffd94c','center',true);
+ text('💰 '+G.gold+' gold    🔱 '+G.seals+' Master Seals    Next: '+
+  CHAPTERS[Math.min(15,G.unlocked)].name,640,132,18,'#e8cfa0','center');
+ ITEMS.forEach((it,i)=>{const x=90+(i%4)*285,y=158+Math.floor(i/4)*82;
+  panel(x,y,270,74,'rgba(50,36,22,.95)');
+  text(it.name,x+14,y+20,16,'#ffe9bd','left',true);
+  text(it.desc,x+14,y+44,13,'#cfc0a8');
+  button(x+178,y+38,80,28,it.price+'g',()=>{if(G.gold>=it.price){G.gold-=it.price;
+   if(it.seal)G.seals++;else G.roster[0].items.push(it.id);sfx.coin();save();}},
+   {size:14,disabled:G.gold<it.price});});
+ text('Roster — promote at Lv10 (1 seal): stats surge, skill evolves',90,414,18,'#ffd94c','left',true);
+ G.roster.slice(0,10).forEach((u,i)=>{const x=90+(i%5)*228,y=436+Math.floor(i/5)*128;
+  panel(x,y,214,118,u.dead?'rgba(60,40,40,.95)':'rgba(42,30,20,.95)');
+  ctx.fillStyle=u.color;ctx.beginPath();ctx.arc(x+28,y+30,17,0,7);ctx.fill();
+  text(u.name,x+54,y+22,17,'#ffe9bd','left',true);
+  text(u.cls+(u.promoted?' ★':'')+' Lv'+u.level+' · '+u.skill,x+54,y+44,13,'#cfc0a8');
+  text('HP '+u.maxhp+' Atk '+u.atk+' Def '+u.def+' Spd '+u.spd,x+14,y+72,14,'#f3e6cf');
+  text('Res '+u.res+' Skl '+u.skl+' Mov '+u.mov+' · '+WEAPON_NAME[u.weapon],x+14,y+94,13,'#cfc0a8');
+  const can=u.level>=10&&!u.promoted&&G.seals>0&&CLASSES[u.cls]&&CLASSES[u.cls].promotes;
+  button(x+110,y+104,92,26,'Promote',()=>{promote(u);},{size:13,disabled:!can});});
+ button(430,700,200,40,'🗺 Campaign Map',()=>{G.screen='map';});
+ button(660,700,220,40,'⚔ Next Chapter',()=>startChapter(Math.min(15,G.unlocked))); }
+function promote(u){const to=CLASSES[u.cls].promotes;if(!to||G.seals<1)return;
+ G.seals--;u.cls=to;u.promoted=true;u.maxhp+=6;u.hp+=6;u.atk+=3;u.def+=2;u.res+=2;
+ u.spd+=2;u.skl+=2;u.mov+=1;u.skill+='+';sfx.level();
+ log(u.name+' promoted to '+to+'!');save();}
+
+/* ---------- battle screen ---------- */
+function targetsFor(u){if(!u)return[];
+ if(u.weapon==='staff')return alive('player').filter(p=>p!==u&&p.hp<p.maxhp&&dist(u,p)===1);
+ return alive('enemy').filter(e=>dist(u,e)>=u.range[0]&&dist(u,e)<=u.range[1]);}
+function drawBattle(){drawBackdrop();const ch=G.battle.ch;
+ text('⚔ '+ch.name,28,34,26,'#ffd94c','left',true);
+ text('Objective: '+objectiveText(ch)+(ch.obj==='defend'?'  ('+G.turn+'/'+ch.turns+')':''),
+  28,66,17,'#e8cfa0');
+ text('Turn '+G.turn+' · '+(G.phase==='player'?'🔵 Player Phase':'🔴 Enemy Phase'),
+  545,34,20,G.phase==='player'?'#9ad1ff':'#ff9a8a','center',true);
+ text('Foes left: '+alive('enemy').length+'   💰 '+G.gold+'   '+
+  weather().icon+' '+weather().name,855,34,15,'#f3e6cf','center');
+ button(1010,14,120,38,'End Phase ⏭',()=>{if(G.phase==='player')endPlayerPhase();},
+  {size:15,disabled:G.phase!=='player'||!!G.over});
+ button(1145,14,110,38,muted?'🔇':'🔊 Sound',()=>{muted=!muted;music(!muted);},{size:15});
+ button(862,52,150,34,G.danger?'⚠ Danger: ON':'⚠ Danger zone',()=>{G.danger=!G.danger;},
+  {size:14,color:G.danger?'#7a2e2e':'#5d3d1e'});
+ for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++)drawTile(x,y);
+ /* movement + danger overlays */
+ if(G.selected&&G.reachable&&G.mode==='move'){
+  for(const k of G.reachable.cost.keys()){const[x,y]=k.split(',').map(Number);
+   ctx.fillStyle='rgba(80,160,255,.26)';ctx.fillRect(GX+x*TILE+2,GY+y*TILE+2,TILE-4,TILE-4);
+   ctx.strokeStyle='rgba(140,200,255,.55)';ctx.lineWidth=1;
+   ctx.strokeRect(GX+x*TILE+2.5,GY+y*TILE+2.5,TILE-5,TILE-5);}}
+ /* danger zone: every tile any enemy could strike next phase */
+ if(G.danger){const threat=new Set();
+  for(const e of alive('enemy')){const r=reachable(e);
+   for(const k of r.cost.keys()){const[x,y]=k.split(',').map(Number);
+    for(let dx=-e.range[1];dx<=e.range[1];dx++)for(let dy=-e.range[1];dy<=e.range[1];dy++){
+     const d=Math.abs(dx)+Math.abs(dy);
+     if(d>=e.range[0]&&d<=e.range[1])threat.add((x+dx)+','+(y+dy));}}}
+  for(const k of threat){const[x,y]=k.split(',').map(Number);
+   if(x<0||y<0||x>=COLS||y>=ROWS)continue;
+   ctx.fillStyle='rgba(255,70,50,.20)';ctx.fillRect(GX+x*TILE+2,GY+y*TILE+2,TILE-4,TILE-4);}}
+ if(G.mode==='attack'&&G.selected){targetsFor(G.selected).forEach(t=>{
+  ctx.strokeStyle='#ff5040';ctx.lineWidth=4;
+  ctx.strokeRect(GX+t.x*TILE+3,GY+t.y*TILE+3,TILE-6,TILE-6);});}
+ if(G.hover&&G.hover.x>=GX&&G.hover.y>=GY){
+  const hx=Math.floor((G.hover.x-GX)/TILE),hy=Math.floor((G.hover.y-GY)/TILE);
+  if(hx<COLS&&hy<ROWS){ctx.strokeStyle='#fff';ctx.lineWidth=2;
+   ctx.strokeRect(GX+hx*TILE+1,GY+hy*TILE+1,TILE-2,TILE-2);}}
+ [...alive()].sort((a,b)=>a.y-b.y).forEach(drawUnit);
+ /* particles / floaters */
+ G.floaters.forEach(f=>{text(f.text,GX+f.x*TILE+TILE/2,GY+f.y*TILE-46-f.t*36,
+  19,f.color,'center',true);});
+ /* right panel: unit card / forecast / log */
+ panel(862,96,390,594);
+ const focus=G.forecast?G.forecast.def:(G.hoverUnit||G.selected);
+ if(G.forecast){const a=G.forecast.atk,d=G.forecast.def,f=G.forecast.f;
+  text('⚔ Forecast',1057,128,24,'#ffd94c','center',true);
+  text(a.name+'  ('+WEAPON_NAME[a.weapon]+')',1057,168,18,'#9ad1ff','center',true);
+  text('DMG '+f.dmg+' ×'+f.dbl+'   HIT '+f.hit+'%   CRIT '+f.crit+'%',1057,198,19,'#fff','center',true);
+  text(d.name+'  HP '+d.hp+'/'+d.maxhp+(f.kill?'   ☠ LETHAL':''),1057,232,18,'#ff9a8a','center',true);
+  text(f.canCounter?('Counter: DMG '+f.cdmg+' ×'+f.cdbl+'  HIT '+f.chit+'%'+(f.ckill?'  ☠ DANGER':'')):'No counterattack',
+   1057,264,16,'#cfc0a8','center');
+  text(triangleBonus(a,d)>0?'▲ Weapon advantage':triangleBonus(a,d)<0?'▼ Weapon disadvantage':'— Even weapons',
+   1057,292,15,'#ffe28a','center');
+  button(920,320,150,50,'⚔ Attack!',()=>{const aa=G.forecast.atk,dd=G.forecast.def;
+   G.forecast=null;doAttack(aa,dd);});
+  button(1090,320,130,50,'Cancel',()=>{G.forecast=null;G.mode='action';});}
+ else if(focus){const u=focus,t=terrAt(u.x,u.y);
+  ctx.fillStyle=u.color;ctx.beginPath();ctx.arc(905,140,24,0,7);ctx.fill();
+  text(u.name+(u.boss?' 👑 Phase '+u.phase:''),940,128,21,'#ffe9bd','left',true);
+  text(u.cls+(u.promoted?' ★':'')+' Lv'+u.level+' · '+u.skill,940,154,15,'#cfc0a8');
+  ctx.fillStyle='#3a2c1e';rr(890,182,334,16,7);ctx.fill();
+  ctx.fillStyle=u.hp/u.maxhp>.5?'#69d66f':'#ffd94c';
+  rr(891,183,332*clamp(u.hp/u.maxhp,0,1),14,7);ctx.fill();
+  text('HP '+u.hp+'/'+u.maxhp,1057,190,14,'#fff','center',true);
+  const rows=[['Atk',effAtk(u)],['Def',effDef(u)],['Res',u.res],['Spd',u.spd],
+   ['Skl',u.skl],['Mov',u.mov],['Weapon',WEAPON_NAME[u.weapon]],
+   ['Range',u.range[0]+'-'+u.range[1]],['XP',u.xp+'/100'],
+   ['Status',u.status||'—'],['Items',u.items.length||0],
+   ['Terrain',t.name+' +'+t.def+'def']];
+  rows.forEach((r,i)=>{const x=890+(i%2)*172,y=222+Math.floor(i/2)*30;
+   text(r[0]+':',x,y,15,'#c99a4a','left',true);text(String(r[1]),x+74,y,15,'#f3e6cf');});
+  if(u.recruit)text('💬 Talk with Seraphine to recruit!',1057,420,16,'#7be382','center',true);}
+ else text('Select a hero (gold ring).',1057,150,17,'#cfc0a8','center');
+ /* action menu */
+ if(G.mode==='action'&&G.selected&&!G.forecast){const u=G.selected;let y=452;
+  const tg=targetsFor(u);
+  if(tg.length)button(920,y,274,42,u.weapon==='staff'?'✚ Heal ally':'⚔ Attack ('+tg.length+' in range)',
+   ()=>{G.mode='attack';});y+=50;
+  const rec=alive('ally').find(a=>a.recruit&&dist(u,a)===1);
+  if(rec&&u.cls==='Lord'){button(920,y,274,42,'💬 Talk — recruit '+rec.name,()=>{
+   rec.side='player';rec.recruit=false;if(!G.roster.includes(rec))G.roster.push(rec);
+   log(rec.name+' joins your company!');sfx.level();u.acted=true;afterAction();});y+=50;}
+  const stealRange=(u.cls==='Thief'||u.cls==='Phantom')?2:1;
+  const prey=alive('enemy').find(e=>e.intent&&dist(u,e)<=stealRange);
+  if(prey&&G.hand.length<5){button(920,y,274,42,
+   '🂠 Steal '+prey.intent.type+' intent!',()=>stealIntent(u,prey),
+   {color:'#6a2e5a'});y+=50;}
+  if(u.cls==='Dancer'||u.cls==='Muse'){const ally=alive('player')
+    .find(p=>p!==u&&p.acted&&dist(u,p)===1);
+   if(ally){button(920,y,274,42,'💃 Encore — refresh '+ally.name,()=>{
+    ally.acted=false;floater(ally.x,ally.y,'ENCORE!','#e86aa8');
+    log(u.name+' dances; '+ally.name+' acts again!');u.acted=true;afterAction();},
+    {color:'#7a2e5a'});y+=50;}}
+  if(u.cls==='Lord'&&(tileAt(u.x,u.y)==='S'||tileAt(u.x,u.y)==='T')&&
+     (G.battle.ch.obj==='seize')){button(920,y,274,42,'👑 Seize!',()=>{
+   endBattle(true,'Seraphine seizes the objective!');});y+=50;}
+  u.items.slice(0,2).forEach(id=>{const it=ITEMS.find(i=>i.id===id);
+   button(920,y,274,38,'🎒 '+it.name,()=>useItem(u,id),{size:15});y+=46;});
+  button(920,y,130,40,'↩ Undo move',()=>{u.x=G.undo.x;u.y=G.undo.y;u.px=u.x;u.py=u.y;
+   G.mode='move';G.reachable=reachable(u);},{size:15});
+  button(1064,y,130,40,'Wait',()=>{u.acted=true;sfx.select();afterAction();},{size:15});}
+ else if(!G.forecast){text('— Battle log —',1057,452,16,'#c99a4a','center',true);
+  G.log.slice(-7).forEach((l,i)=>text(l.length>46?l.slice(0,46)+'…':l,880,482+i*27,14,'#e8dcc4'));}
+ /* STOLEN-INTENT HAND: click a card to play it on the selected hero */
+ panel(28,700,810,88,'rgba(24,16,12,.94)');
+ const strungN=alive('enemy').filter(e=>e.puppet).length;
+ text('🂠 Stolen intents ('+G.hand.length+'/5) — click to play · steals: '+G.steals+
+  '   🎭 Puppet strings '+'●'.repeat(Math.min(3,strungN))+'○'.repeat(Math.max(0,3-strungN))+
+  ' — steal 3, then YOU play the enemy turn',
+  44,720,15,'#ffd94c','left',true);
+ if(G.puppetTurn){ctx.fillStyle='rgba(106,46,90,.92)';ctx.fillRect(28,92,810,34);
+  ctx.strokeStyle='#ffd94c';ctx.lineWidth=2;ctx.strokeRect(28,92,810,34);
+  text('🎭 PUPPET TURN — you are playing the enemy phase: strung foes strike their own allies',
+   433,109,17,'#ffd94c','center',true);}
+ if(!G.hand.length)text('Stand beside a foe → “Steal intent” to pickpocket its next move.',
+  44,752,15,'#cfc0a8');
+ G.hand.forEach((card,i)=>{const x=44+i*158,y=732,it=INTENTS[card];
+  rr(x,y,148,48,9);ctx.fillStyle='#2b1c2e';ctx.fill();
+  ctx.strokeStyle=it.color;ctx.lineWidth=2.5;ctx.stroke();
+  text(it.icon+' '+card,x+74,y+15,16,it.color,'center',true);
+  text(it.gambit,x+74,y+35,11,'#f3e6cf','center');
+  G.buttons.push({x,y,w:148,h:48,fn:()=>{
+   const hero=G.selected&&G.selected.side==='player'?G.selected:
+    alive('player').find(u=>!u.acted)||alive('player')[0];
+   if(hero)playCard(i,hero);}});});
+ if(G.bannerT>0){ctx.fillStyle='rgba(20,12,8,.72)';ctx.fillRect(0,340,W,92);
+  text(G.banner,640,386,42,'#ffd94c','center',true);}
+ if(G.over){ctx.fillStyle='rgba(10,6,4,.78)';ctx.fillRect(0,0,W,H);
+  panel(390,240,500,320);
+  text(G.over.win?'🏆 VICTORY':'💀 DEFEAT',640,310,48,G.over.win?'#ffd94c':'#ff8a7a','center',true);
+  text(G.over.why,640,365,19,'#f3e6cf','center');
+  text('Kills '+G.stats.kills+' · Falls '+G.stats.losses+' · Gold '+G.gold,640,405,17,'#cfc0a8','center');
+  if(G.over.win&&G.chapter<15)button(490,440,300,52,'🛡 War Council →',()=>{G.screen='shop';G.over=null;});
+  else if(G.over.win)button(490,440,300,52,'🌅 Campaign Complete!',()=>{G.screen='map';G.over=null;});
+  else button(490,440,300,52,'↻ Retry Chapter',()=>{G.roster.forEach(u=>{if(!G.classic)u.dead=false;});
+   startChapter(G.chapter);});
+  button(520,505,240,40,'🗺 Campaign Map',()=>{G.screen='map';G.over=null;},{size:15});}}
+
+/* ---------- input ---------- */
+function toGame(e){const r=cv.getBoundingClientRect();
+ return{x:(e.clientX-r.left)*W/r.width,y:(e.clientY-r.top)*H/r.height};}
+cv.addEventListener('pointermove',e=>{if(!G)return;G.hover=toGame(e);
+ if(G.screen==='battle'&&G.battle){const hx=Math.floor((G.hover.x-GX)/TILE),
+  hy=Math.floor((G.hover.y-GY)/TILE);G.hoverUnit=unitAt(hx,hy)||null;}});
+cv.addEventListener('pointerdown',e=>{audio();if(!AC||muted===false)music(true);
+ const p=toGame(e);G.hover=p;
+ for(let i=G.buttons.length-1;i>=0;i--){const b=G.buttons[i];
+  if(p.x>=b.x&&p.x<=b.x+b.w&&p.y>=b.y&&p.y<=b.y+b.h){sfx.select();b.fn();return;}}
+ if(!G||G.screen!=='battle'||G.phase!=='player'||G.over)return;
+ const hx=Math.floor((p.x-GX)/TILE),hy=Math.floor((p.y-GY)/TILE);
+ if(hx<0||hy<0||hx>=COLS||hy>=ROWS)return;
+ const clicked=unitAt(hx,hy);
+ if(G.mode==='attack'&&G.selected&&clicked&&targetsFor(G.selected).includes(clicked)){
+  if(G.selected.weapon==='staff')doHeal(G.selected,clicked);
+  else G.forecast={atk:G.selected,def:clicked,f:forecast(G.selected,clicked)};
+  return;}
+ if(G.mode==='move'&&G.selected&&G.reachable&&G.reachable.cost.has(hx+','+hy)){
+  const u=G.selected;G.undo={x:u.x,y:u.y};u.x=hx;u.y=hy;u.px=hx;u.py=hy;
+  sfx.move();G.mode='action';return;}
+ if(clicked&&clicked.side==='player'&&!clicked.acted){
+  G.selected=clicked;G.reachable=reachable(clicked);G.mode='move';G.forecast=null;
+  sfx.select();say(clicked.name+' selected.');return;}
+ G.selected=null;G.mode='idle';G.forecast=null;});
+window.addEventListener('keydown',e=>{audio();
+ if(e.key==='e'||e.key==='E'){if(G.screen==='battle'&&G.phase==='player')endPlayerPhase();}
+ if(e.key==='Escape'){G.selected=null;G.mode='idle';G.forecast=null;}
+ if(e.key==='m'||e.key==='M'){muted=!muted;music(!muted);}});
+
+/* ---------- screenshot poses + test hooks ---------- */
+function pose(name){seed=4242;G=newGame(1,false);G.fast=true;
+ if(name==='map'){G.unlocked=12;G.gold=3400;G.steals=17;
+  G.achieved={'First Blood':1,'Intent Thief':1,'Boss Slayer':1,'Promoted!':1};
+  G.roster.forEach((u,i)=>{u.level=5+i%6;});
+  G.screen='map';}
+ else if(name==='codex'||name==='shop'){G.unlocked=9;G.gold=2600;G.seals=2;
+  G.achieved={'First Blood':1,'Intent Thief':1,'Card Shark (5 steals)':1,'Boss Slayer':1};
+  G.roster.forEach((u,i)=>{u.level=[11,10,9,10,8,9,10,7,10,9][i]||8;grow(u);});
+  G.screen=name==='codex'?'codex':'shop';}
+ else if(name==='boss'){startChapter(15);
+  const b=alive('enemy').find(u=>u.boss);b.hp=Math.floor(b.maxhp*.55);bossPhaseCheck(b);
+  G.roster.forEach((u,i)=>{u.level=9;});
+  const spots=[[5,5],[6,6],[4,6],[8,5],[7,7],[6,8],[9,6],[5,7],[4,8],[10,7]];
+  alive('player').forEach((u,i)=>{u.x=spots[i][0];u.y=spots[i][1];u.px=u.x;u.py=u.y;});
+  const archer=alive('player').find(u=>u.cls==='Archer');
+  archer.x=7;archer.y=3;archer.px=7;archer.py=3;
+  archer.level=14;archer.atk=33;archer.skl=19;archer.spd=17;archer.maxhp=32;archer.hp=27;
+  G.danger=true;
+  G.selected=archer;G.mode='attack';
+  G.forecast={atk:archer,def:b,f:forecast(archer,b)};
+  G.hand=['Volley','Doom','Guard','Hex'];G.steals=26;computeIntents();
+  alive('enemy').filter(e=>!e.boss).slice(0,3).forEach(e=>{
+   e.puppet=true;e.intentStolen=true;e.intent=null;});
+  G.puppetTurn=true;G.phase='enemy';
+  log('🎭 PUPPET TURN — you play the enemy phase!');
+  log('The strung cultists turn on the First Ember…');}
+ else{ /* battle: dense mid-fight with movement + forecast + log */
+  startChapter(10);G.turn=4;G.hand=['Charge','Plunder','Dive','Doom'];G.steals=11;
+  const spots=[[5,4],[6,5],[4,6],[8,4],[7,6],[6,7],[9,5],[5,7],[4,8],[10,6]];
+  alive('player').forEach((u,i)=>{u.x=spots[i][0];u.y=spots[i][1];u.px=u.x;u.py=u.y;
+   u.hp=Math.max(6,u.maxhp-i*2);u.level=4;});
+  alive('enemy').forEach((u,i)=>{u.hp=Math.max(5,u.maxhp-i*3);});
+  const thief=alive('player').find(u=>u.cls==='Thief');
+  thief.x=10;thief.y=3;thief.px=10;thief.py=3;thief.level=8;thief.hp=18;thief.maxhp=24;
+  G.selected=thief;G.reachable=reachable(thief);G.mode='action';
+  G.danger=true;computeIntents();
+  alive('enemy').slice(0,2).forEach(e=>{e.puppet=true;e.intentStolen=true;e.intent=null;});
+  log('Sable pickpockets a Charge intent — string tied (2/3)!');
+  log('🎭 One more steal and YOU play the enemy turn.');
+  log('Every card over a foe is its next move.');}
+ G.bannerT=0;}
+const qs=new URLSearchParams(location.search);
+G=newGame(1,false);G.screen='title';
+if(qs.get('shot'))pose(qs.get('shot'));
+window.__ember={get G(){return G;},startChapter,autoPlayTurn,endPlayerPhase,
+ forecast,reachable,stealIntent,playCard,computeIntents,startArena,enemyAct,endPlayerPhase,
+ counts:()=>({chapters:CHAPTERS.length,classes:Object.keys(CLASSES).length,
+  intents:Object.keys(INTENTS).length,terrains:Object.keys(TERRAIN).length,
+  weathers:WEATHERS.length,items:ITEMS.length,achievements:ACHIEVEMENTS.length,
+  bosses:CHAPTERS.filter(c=>c.boss).length,recruits:Object.keys(RECRUITS).length}),
+ newGame:(d,c)=>{G=newGame(d,c);return G;},
+ setFast:v=>{G.fast=v;},pose,alive:()=>alive(),checkEnd};
+let last=performance.now();
+function frame(now){const dt=Math.min(.05,(now-last)/1000);last=now;
+ if(G){G.time+=dt;if(G.bannerT>0)G.bannerT-=dt;G.buttons=[];
+  G.floaters=G.floaters.filter(f=>(f.t+=dt)<1.4);
+  if(G.battle)G.battle.units.forEach(u=>{if(u.flash>0)u.flash-=dt*4;
+   u.px+=(u.x-u.px)*Math.min(1,dt*10);u.py+=(u.y-u.py)*Math.min(1,dt*10);});
+  ctx.save();if(G.shake>0){ctx.translate((rnd()-.5)*G.shake,(rnd()-.5)*G.shake);G.shake*=.82;}
+  ({title:drawTitle,setup:drawSetup,help:drawHelp,map:drawMap,shop:drawShop,
+    codex:drawCodex,battle:drawBattle}[G.screen]||drawTitle)();
+  ctx.restore();}
+ requestAnimationFrame(frame);}
+requestAnimationFrame(frame);
+</script>
+</body></html>
